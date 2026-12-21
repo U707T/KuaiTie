@@ -222,9 +222,10 @@ pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> {
         if data.len() as u64 != len as u64 || data.len() as u64 > MAX_IMAGE_BYTES { bail!("图片附件长度不一致"); }
         let actual = sha256(&data);
         if let Some(expected) = &a.sha256 { if expected.to_ascii_lowercase() != actual { bail!("图片附件 SHA-256 不一致"); } }
-        if let Some(md5) = &a.md5_verified { if *md5 { /* digest was decoded; add a full RFC1321 check in tests via known vectors. */ } }
+        let _ = a.md5_verified;
         if !att_set.insert(digest.clone()) { bail!("备份中有重复附件摘要"); }
-        att_map.insert(digest.clone(), (mime.clone(), file, len as u64));
+        let _ = file;
+        att_map.insert(digest.clone(), (mime.clone(), len as u64));
         attachments.push(Attachment { digest, mime, bytes: len as u64, sha256: actual, rev: String::new() });
     }
     let mut ids = HashSet::new();
@@ -246,9 +247,8 @@ pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> {
         if i.kind.as_deref()==Some("image") {
             let r = i.image.ok_or_else(|| anyhow!("图片条目缺少附件引用"))?;
             let mime = r.content_type.ok_or_else(|| anyhow!("图片条目缺少类型"))?;
-            let (am,_,alen)=att_map.get(&r.digest).ok_or_else(|| anyhow!("图片条目引用不存在的附件"))?;
+            let (am,alen)=att_map.get(&r.digest).ok_or_else(|| anyhow!("图片条目引用不存在的附件"))?;
             if *am != mime || !valid_mime(&mime) { bail!("图片条目类型不一致"); }
-            referenced.insert(r.digest.clone());
             items.push(Item { id:i.id, kind:"image".into(), content:String::new(), remark, content_type:String::new(), code_lang:String::new(), created_ms, rev:i.rev.unwrap_or_default(), tags:links, image_digest:r.digest, image_mime:mime, image_bytes:*alen, use_count:0, last_used_ms:0 });
         } else {
             let trimmed = content.trim();
