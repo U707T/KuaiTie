@@ -181,9 +181,12 @@ jobs:
           # The --json export is a read-only snapshot, not an import source.
           Expect-Refusal @('import', '--backup', '.ci-fixture/export.json', '--data', '.ci-fixture/data-from-export') '无法导入'
 
-          & .\target\release\KuaiTie.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-Item .\target\release\KuaiTie.exe).Length -lt 100000) { throw 'native binary missing' }
+          # The GUI binary is a windows-subsystem executable, so its --version
+          # text goes to an attached console rather than a PowerShell pipe;
+          # only assert that it starts and exits cleanly.
+          $gui = Start-Process -FilePath .\target\release\KuaiTie.exe -ArgumentList '--version' -Wait -PassThru
+          if ($gui.ExitCode -ne 0) { throw "KuaiTie.exe --version exited $($gui.ExitCode)" }
+          if ((Get-Item .\target\release\KuaiTie.exe).Length -lt 1000000) { throw 'native binary missing' }
 
       - name: Package portable Windows app and CLI
         shell: pwsh
