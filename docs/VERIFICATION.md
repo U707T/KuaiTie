@@ -62,6 +62,45 @@ KuaiTie 0.1.0
 - `search --query KuaiTie`：命中 `collection/collect/1`（rust 代码条目）。
 - 负向：重复正文备份被拒（退出码 1）；同一数据目录重复导入被拒；`export` 目标已存在被拒；`--json` 与 `--sqlite` 同用被拒；未知选项、缺参、`--limit abc`、`--limit 0`、不存在的数据目录均按预期报错并返回 1。
 
+### 4.1 真实「备忘快贴」备份迁移（只读源）
+
+源文件：`备忘快贴-备份-20261222.json`（16,715 条，个人数据，未上传、未提交、未改动）。
+
+```text
+verify: ok=true, 338 ms
+  16715 items / 16661 text / 54 image / 13581 tags / 16667 tag_links
+  7710 usage / 56 attachments / 54 referenced / 349+11 tombstones
+import: ok=true, 4.6 s
+  与 verify 完全一致；保留 2 个未被引用的原始附件，墓碑保留
+  源文件 SHA-256 导入前后一致（788F3734…）
+info:  16715 条记录（16661 文本 / 54 图片），13581 标签，7710 次使用记录，
+       56 附件（引用 54），0 个标签置顶
+search "完数" / "SELECT score"：命中预期条目
+磁盘：attachments 56 个文件 3.79 MB；kuaitie.db 65.8 MB；共 57 个文件 66.5 MB
+export --sqlite：items 16715 / tags 13581 / integrity_check = ok
+```
+
+这一步发现并修掉了两个**只有真实数据才会暴露**的问题：
+
+1. 旧标签中有 4 个名称长度 61–62 字符（编辑器上限 60），导入器原先整份拒绝 → 改为导入允许至 512 字符，编辑器仍限制 60；
+2. 有一条历史记录的正文只有空白字符，原导入器拒绝整份备份 → 改为保留该记录，且不参与“重复正文”判定。
+
+两者都补了回归测试（`whitespace_only_text_note_is_preserved_on_import` 等）。
+
+### 4.2 原生界面启动冒烟
+
+以隔离数据目录启动 `KuaiTie.exe --data <临时目录>`，不触碰用户真实资料库：
+
+- 窗口标题为 `KuaiTie · 快贴`，进程存活，工作集约 113 MB、17 个线程，说明 eframe/egui、内嵌中文字体、SQLite 与全局热键初始化均成功（初始化失败会直接退出）。
+- 首次启动创建 `kuaitie.db`（含 WAL）。
+- 用 `taskkill` 发送正常关闭请求后进程退出，并写出 `settings.json`：`{"dark":null,"hotkey":"Ctrl+Alt+Space","hide_on_copy":true,"auto_paste":true}`。
+
+窗口内的实际交互（点按、粘贴、截图、热键唤醒）仍需人工确认，见第 6 节。
+
+### 4.3 环境备注
+
+本机把制品解压到仓库内 `dist/expanded/` 时，该目录继承了工作区的一条 `Everyone:(DENY)` 访问控制项，导致任何进程都无法在其中新建子目录（`os error 5`）。同一 ZIP 解压到 `%TEMP%` 后一切正常，因此这是本机目录权限现象，不是程序缺陷。**交付 ZIP 请解压到可写的普通目录**（例如 `D:\Apps\KuaiTie`）。
+
 ## 5. 已由自动化覆盖的行为
 
 - 备份导入：字段校验、重复 ID/正文、标签与附件引用、路径穿越、附件长度与 SHA-256、未引用附件保留、墓碑与存活记录冲突拒绝、失败回滚（SQL 与已发布附件）、导入后 `integrity_check`。
