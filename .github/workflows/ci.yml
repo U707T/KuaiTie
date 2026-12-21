@@ -215,6 +215,13 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          name: Cargo.lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
           name: KuaiTie-windows-x64
           path: dist/
           if-no-files-found: error
