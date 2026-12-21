@@ -154,7 +154,7 @@ struct RawImageRef { digest: String, #[serde(rename="contentType")] content_type
 #[derive(Deserialize)]
 struct RawUsage { #[serde(rename="itemId")] item_id: String, count: i64, #[serde(rename="useAtMs")] use_at_ms: i64, rev: Option<String> }
 #[derive(Deserialize)]
-struct RawAttachment { digest: String, #[serde(rename="contentType")] content_type: Option<String>, length: Option<i64>, #[serde(rename="file")] file: Option<String>, sha256: Option<String>, #[serde(rename="md5Verified")] md5_verified: Option<bool> }
+struct RawAttachment { digest: String, #[serde(rename="contentType")] content_type: Option<String>, length: Option<i64>, #[serde(rename="file")] file: Option<String>, sha256: Option<String> }
 #[derive(Deserialize)]
 struct RawDeleted { #[serde(rename="collectionTombstones")] items: Option<Vec<RawDeletedDoc>>, #[serde(rename="tagTombstones")] tags: Option<Vec<RawDeletedDoc>> }
 #[derive(Deserialize)]
@@ -218,21 +218,18 @@ pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> {
         if !valid_mime(&mime) { bail!("不支持的图片类型 {mime}"); }
         let len = a.length.ok_or_else(|| anyhow!("附件缺少长度"))?;
         if len <= 0 || len as u64 > MAX_IMAGE_BYTES { bail!("图片附件大小无效"); }
-        let file = image_inside(&root, a.file.as_deref().ok_or_else(|| anyhow!("附件缺少路径"))?)?;
+        let _ = image_inside(&root, a.file.as_deref().ok_or_else(|| anyhow!("附件缺少路径"))?)?;
         let data = fs::read(&file)?;
         if data.len() as u64 != len as u64 || data.len() as u64 > MAX_IMAGE_BYTES { bail!("图片附件长度不一致"); }
         let actual = sha256(&data);
         if let Some(expected) = &a.sha256 { if expected.to_ascii_lowercase() != actual { bail!("图片附件 SHA-256 不一致"); } }
-        let _ = a.md5_verified;
         if !att_set.insert(digest.clone()) { bail!("备份中有重复附件摘要"); }
-        let _ = file;
         att_map.insert(digest.clone(), (mime.clone(), len as u64));
         attachments.push(Attachment { digest, mime, bytes: len as u64, sha256: actual, rev: String::new() });
     }
     let mut ids = HashSet::new();
     let mut content_set = HashSet::new();
     let mut items = Vec::with_capacity(raw.items.len());
-    let mut referenced = HashSet::new();
     for i in raw.items {
         unique_insert(&mut ids, i.id.clone(), "条目 ID")?;
         if i.id.is_empty() || i.id.len() > 256 { bail!("条目 ID 长度无效"); }
@@ -448,7 +445,7 @@ impl Engine {
     pub fn pin_ids(&self,tag:&str)->Result<Vec<String>>{ Ok(self.conn.query_row("SELECT item_ids FROM tag_pins WHERE tag_code=?",[tag],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default().split('\u{1f}').filter(|s|!s.is_empty()).map(str::to_string).collect()) }
     pub fn set_pins(&self,tag:&str,ids:&[String])->Result<()>{
         if tag.is_empty()||tag=="empty" { bail!("请选择标签"); }
-        if !ids.is_empty() { if !self.tag_exists(tag)? { bail!("标签不存在"); } }
+        if !ids.is_empty() && !self.tag_exists(tag)? { bail!("标签不存在"); }
         let ids=ids.join("\u{1f}");
         if ids.is_empty() { self.conn.execute("DELETE FROM tag_pins WHERE tag_code=?",[tag])?; } else { self.conn.execute("INSERT INTO tag_pins(tag_code,item_ids) VALUES(?,?) ON CONFLICT(tag_code) DO UPDATE SET item_ids=excluded.item_ids",params![tag,ids])?; }
         Ok(())
