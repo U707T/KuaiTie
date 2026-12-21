@@ -36,9 +36,13 @@ jobs:
           if ($data.Count -gt 0) { throw "tracked data or binary files: $($data -join ', ')" }
           $pattern = 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{24,}'
           $hits = @(git grep -lIE $pattern -- .)
-          if ($LASTEXITCODE -eq 1) { Write-Host 'no credential-like patterns in tracked files' }
-          elseif ($LASTEXITCODE -ne 0) { throw 'git grep failed' }
+          $code = $LASTEXITCODE
+          if ($code -eq 1) { Write-Host 'no credential-like patterns in tracked files' }
+          elseif ($code -ne 0) { throw 'git grep failed' }
           elseif ($hits.Count -gt 0) { throw "credential-like pattern in: $($hits -join ', ')" }
+          # `git grep` reports 1 when nothing matched; do not let that leak out
+          # as the step's exit status.
+          $global:LASTEXITCODE = 0
 
       - name: Cache cargo registry and build output
         uses: actions/cache@v4
