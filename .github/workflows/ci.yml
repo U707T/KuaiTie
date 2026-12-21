@@ -188,6 +188,9 @@ jobs:
           $guiBinary = Get-Item .\target\release\KuaiTie.exe
           if ($guiBinary.Length -lt 1000000) { throw 'native binary missing' }
           Write-Host ("KuaiTie.exe = {0:N0} bytes" -f $guiBinary.Length)
+          # Refusal checks intentionally leave $LASTEXITCODE=1; a pwsh -Command
+          # script would inherit that as the step status, so end explicitly.
+          exit 0
 
       - name: Package portable Windows app and CLI
         shell: pwsh
