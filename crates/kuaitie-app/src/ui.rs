@@ -213,7 +213,7 @@ pub struct KuaiTie {
     items: Vec<Item>,
     tags: Vec<(Tag, i64)>,
     pins: HashMap<String, Vec<String>>,
-    results: Vec<Item>,
+    results: Vec<usize>,
     mode: Mode,
     tag_code: String,
     query: String,
@@ -418,17 +418,24 @@ impl KuaiTie {
         }
     }
     fn apply_filter(&mut self) {
-        let mut rows: Vec<Item> = self
+        // Indices, not clones: a 16k-note library would otherwise copy every
+        // matching string on each keystroke.
+        let mut rows: Vec<usize> = self
             .items
             .iter()
-            .filter(|i| item_matches(i, &self.query, self.mode, &self.tag_code))
-            .cloned()
+            .enumerate()
+            .filter(|(_, i)| item_matches(i, &self.query, self.mode, &self.tag_code))
+            .map(|(n, _)| n)
             .collect();
         if self.mode == Mode::Tag {
             let pins = self.pins.get(&self.tag_code).cloned().unwrap_or_default();
             // `Option` orders `None` first, which would push pinned notes to the
             // bottom; unpinned rows must sort last, pinned ones in pin order.
-            rows.sort_by_key(|i| pins.iter().position(|id| id == &i.id).unwrap_or(usize::MAX));
+            rows.sort_by_key(|n| {
+                pins.iter()
+                    .position(|id| id == &self.items[*n].id)
+                    .unwrap_or(usize::MAX)
+            });
         }
         self.results = rows;
         if self.selected >= self.results.len() {
@@ -447,8 +454,16 @@ impl KuaiTie {
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
+    fn result_at(&self, index: usize) -> Option<&Item> {
+        self.results.get(index).and_then(|slot| self.items.get(*slot))
+    }
+    fn position_of(&self, id: &str) -> Option<usize> {
+        self.results
+            .iter()
+            .position(|slot| self.items.get(*slot).is_some_and(|item| item.id == id))
+    }
     fn selected_item(&self) -> Option<&Item> {
-        self.results.get(self.selected)
+        self.result_at(self.selected)
     }
     fn show_pins(&self, id: &str) -> bool {
         self.pins
@@ -513,11 +528,17 @@ impl KuaiTie {
             .results
             .iter()
             .take(visible)
+            .filter_map(|slot| self.items.get(*slot))
             .filter(|i| i.kind == "image" && i.created_ms > 0)
             .map(|i| i.image_digest.as_str())
             .collect();
         self.textures.retain(|k, _| needed.contains(k.as_str()));
-        let live: HashSet<&str> = self.results.iter().map(|i| i.id.as_str()).collect();
+        let live: HashSet<&str> = self
+            .results
+            .iter()
+            .filter_map(|slot| self.items.get(*slot))
+            .map(|i| i.id.as_str())
+            .collect();
         self.code_cache
             .retain(|k, _| live.contains(k.split(':').next().unwrap_or("")));
         if self.code_cache.len() > 128 {
@@ -562,7 +583,7 @@ impl KuaiTie {
         let current = self.selected_item().map(|i| i.id.clone());
         self.set_query(q);
         if let Some(id) = current {
-            self.selected = self.results.iter().position(|i| i.id == id).unwrap_or(0);
+            self.selected = self.position_of(&id).unwrap_or(0);
         }
         if self.query.is_empty() {
             ctx.memory_mut(|m| {
@@ -609,7 +630,7 @@ impl KuaiTie {
                 }
                 self.sort_items();
                 self.apply_filter();
-                if let Some(pos) = self.results.iter().position(|i| i.id == selected_id) {
+                if let Some(pos) = self.position_of(&selected_id) {
                     self.selected = pos;
                 }
                 if copied && self.settings.hide_on_copy {
@@ -1099,12 +1120,12 @@ impl KuaiTie {
             let is_auto_pin = self.mode == Mode::Tag
                 && self.results.len() == 1
                 && pinned.len() == 1
-                && pinned.first() == self.results.first().map(|i| &i.id);
+                && pinned.first().map(String::as_str) == self.result_at(0).map(|i| i.id.as_str());
             self.batch = false;
             self.batch_ids.clear();
             self.menu_note = None;
             if is_auto_pin {
-                let item = self.results[0].clone();
+                let item = self.result_at(0).cloned();
                 self.copy(ctx, &item, None, true);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1224,7 +1245,10 @@ impl KuaiTie {
                     self.scroll_to_selected = true;
                 }
                 if del_shortcut {
-                    let id = self.results[self.selected].id.clone();
+                    let id = match self.result_at(self.selected) {
+                Some(item) => item.id.clone(),
+                None => return,
+            };
                     self.delete_confirm(vec![id]);
                     return;
                 }
@@ -1480,11 +1504,11 @@ impl KuaiTie {
     fn normal_list(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
         let shown = ((self.page * view::PAGE).min(self.results.len())) as f32;
-        let ids: Vec<String> = self
+        let slots: Vec<usize> = self
             .results
             .iter()
             .take(shown as usize)
-            .map(|i| i.id.clone())
+            .cloned()
             .collect();
         let mut clicked = None;
         let mut double = None;
@@ -1508,8 +1532,8 @@ impl KuaiTie {
             // hit areas and unreachable cards.
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
-            for (idx, id) in ids.iter().enumerate() {
-                let Some(item) = self.items.iter().find(|i| i.id == *id) else {
+            for (idx, slot) in slots.iter().enumerate() {
+                let Some(item) = self.items.get(*slot) else {
                     continue;
                 };
                 let is_selected = idx == selected;
@@ -1556,7 +1580,7 @@ impl KuaiTie {
         self.scroll_to_selected = false;
         if let Some(idx) = secondary {
             self.selected = idx;
-            if let Some(id) = ids.get(idx) {
+            if let Some(id) = self.result_at(idx).map(|item| item.id.clone()) {
                 self.menu_note = Some((id.clone(), pointer.unwrap_or(egui::pos2(120.0, 120.0))));
             }
         }
@@ -1566,14 +1590,16 @@ impl KuaiTie {
         }
         if let Some(idx) = double {
             if !self.batch {
-                if let Some(item) = self.results.get(idx).cloned() {
+                if let Some(item) = self.result_at(idx).cloned() {
                     self.selected = idx;
                     self.copy(ctx, &item, None, true);
                 }
             }
         }
         if self.batch {
-            let toggle = toggled.or_else(|| clicked.map(|idx| ids[idx].clone()));
+            let toggle = toggled.or_else(|| {
+                clicked.and_then(|idx| self.result_at(idx).map(|item| item.id.clone()))
+            });
             if let Some(id) = toggle {
                 if !self.batch_ids.remove(&id) {
                     self.batch_ids.insert(id);
@@ -1626,8 +1652,13 @@ impl KuaiTie {
         {
             self.batch_ids.clear();
             if checked {
-                self.batch_ids
-                    .extend(self.results.iter().map(|i| i.id.clone()));
+                let ids: Vec<String> = self
+                    .results
+                    .iter()
+                    .filter_map(|slot| self.items.get(*slot))
+                    .map(|item| item.id.clone())
+                    .collect();
+                self.batch_ids.extend(ids);
             }
         }
         ui.separator();
@@ -1635,8 +1666,8 @@ impl KuaiTie {
             .id_salt(BATCH_SCROLL)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let rows = self.results.clone();
-                for (idx, item) in rows.iter().enumerate() {
+                let rows: Vec<usize> = self.results.clone();
+                for item in rows.iter().filter_map(|slot| self.items.get(*slot)) {
                     let mut on = self.batch_ids.contains(&item.id);
                     let title = if item.kind == "image" {
                         if item.remark.is_empty() {
