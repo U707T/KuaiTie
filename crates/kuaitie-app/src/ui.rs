@@ -293,6 +293,17 @@ impl KuaiTie {
     }
     pub fn new_with_root(ctx: &egui::Context, root: PathBuf) -> Result<Self> {
         view::install(ctx);
+        // Some virtual display drivers report a DPI scale that does not match
+        // the window they actually create, which leaves the GPU surface blank.
+        // KUAITE_PPP pins egui's pixels-per-point so the framebuffer and the
+        // window agree; unset means "trust the platform".
+        if let Ok(value) = std::env::var("KUAITE_PPP") {
+            if let Ok(ppp) = value.parse::<f32>() {
+                if ppp.is_finite() && (0.5..=4.0).contains(&ppp) {
+                    ctx.set_pixels_per_point(ppp);
+                }
+            }
+        }
         let db_path = root.join("kuaitie.db");
         let settings = load_settings(&root.join("settings.json"));
         let preferred = settings
