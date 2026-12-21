@@ -746,7 +746,10 @@ impl Engine {
         let Some(mut item) = found else { return Ok(None) };
         let tags = {
             let mut tag_stmt = self.conn.prepare("SELECT tag_code FROM item_tags WHERE item_id=? ORDER BY rank")?;
-            tag_stmt.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+            let rows: Vec<String> = tag_stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
         };
         item.tags = tags;
         Ok(Some(item))
