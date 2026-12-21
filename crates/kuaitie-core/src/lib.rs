@@ -569,7 +569,7 @@ impl Engine {
             tx.execute("INSERT OR IGNORE INTO deleted_items(id) VALUES(?)",[id])?;
             for pin in &pins {
                 let rest=pin.1.split('\u{1f}').filter(|s|!s.is_empty()&&*s!=id.as_str()).collect::<Vec<_>>().join("\u{1f}");
-                if rest.is_empty(){tx.execute("DELETE FROM tag_pins WHERE tag_code=?",[pin.0])?;}else{tx.execute("UPDATE tag_pins SET item_ids=? WHERE tag_code=?",params![rest,pin.0.as_str()])?;}
+                if rest.is_empty(){tx.execute("DELETE FROM tag_pins WHERE tag_code=?",[pin.0.as_str()])?;}else{tx.execute("UPDATE tag_pins SET item_ids=? WHERE tag_code=?",params![rest,pin.0.as_str()])?;}
             }
             if i.kind=="image" && !i.image_digest.is_empty() {
                 let shared:i64=tx.query_row("SELECT COUNT(*) FROM items WHERE image_digest=?",[&i.image_digest],|r|r.get(0))?;
