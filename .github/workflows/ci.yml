@@ -87,19 +87,19 @@ jobs:
           retention-days: 3
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D clippy::correctness
+        run: cargo clippy --locked --workspace --all-targets -- -D clippy::correctness
 
       - name: Core tests (import, search, tags, pins, images, normalizer)
-        run: cargo test -p kuaitie-core --all-targets
+        run: cargo test --locked -p kuaitie-core --all-targets
 
       - name: App logic tests and offscreen native UI rendering
-        run: cargo test -p kuaitie-app --features logic --test ui_smoke
+        run: cargo test --locked -p kuaitie-app --features logic --test ui_smoke
 
       - name: App unit tests (hotkey parser)
-        run: cargo test -p kuaitie-app --features logic --bins
+        run: cargo test --locked -p kuaitie-app --features logic --bins
 
       - name: Build desktop and CLI
-        run: cargo build --release --workspace
+        run: cargo build --release --locked --workspace
 
       - name: CLI smoke test against synthetic fixtures
         shell: pwsh
