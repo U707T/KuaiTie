@@ -25,9 +25,9 @@ pub fn palette(dark: bool) -> Palette {
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let regular = include_bytes!("../../../../assets/SourceHanSansSC-Regular.otf");
+    let regular = include_bytes!("../../../assets/SourceHanSansSC-Regular.otf");
     fonts.font_data.insert("KuaiTie CJK".into(), Arc::new(egui::FontData::from_static(regular)));
-    fonts.font_data.insert("KuaiTie Mono".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../../../assets/JetBrainsMono-Regular.ttf"))));
+    fonts.font_data.insert("KuaiTie Mono".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../../assets/JetBrainsMono-Regular.ttf"))));
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "KuaiTie CJK".into());
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "KuaiTie Mono".into());
     fonts.families.entry(FontFamily::Monospace).or_default().push("KuaiTie CJK".into());
