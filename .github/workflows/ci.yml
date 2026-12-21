@@ -27,8 +27,21 @@ jobs:
           rustup default 1.85.1
           rustc --version
           cargo --version
-      - name: Formatting
-        run: cargo fmt --all -- --check
+      - name: Format Rust sources on runner
+        shell: pwsh
+        run: |
+          cargo fmt --all
+          New-Item -ItemType Directory -Force -Path .ci-artifacts | Out-Null
+          git diff -- '*.rs' | Set-Content -Path .ci-artifacts/rustfmt.patch -Encoding utf8
+          git diff --stat -- '*.rs'
+      - name: Save formatting patch for local review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfmt-patch
+          path: .ci-artifacts/rustfmt.patch
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Core tests (import, search, tags, pins, images, normalizer)

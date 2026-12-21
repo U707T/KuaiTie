@@ -13,18 +13,18 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:png"]
+desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:png", "dep:chrono"]
 logic = ["dep:eframe", "dep:png", "kuaitie-core/rusqlite"]
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, optional = true }
 kuaitie-core = { path = "../kuaitie-core" }
 serde.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"], optional = true }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"], optional = true }
-global-hotkey = "0.7.0"
+global-hotkey = { version = "0.7.0", optional = true }
 rfd = { version = "0.15.4", default-features = false, optional = true }
 png = { version = "0.17.16", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
