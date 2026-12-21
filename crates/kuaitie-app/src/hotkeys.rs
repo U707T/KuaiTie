@@ -1,0 +1,59 @@
+//! Small pure hotkey parser, independent of the Windows registration API.
+
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord { pub ctrl: bool, pub alt: bool, pub shift: bool, pub key: Key }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key { Char(char), F(u8), Space }
+
+pub fn parse(input: &str) -> Option<Chord> {
+    let mut chord = Chord { ctrl: false, alt: false, shift: false, key: Key::Space };
+    let parts: Vec<&str> = input.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() { return None; }
+    for (i, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if i + 1 == parts.len() {
+            let key = match lower.as_str() {
+                "space" => Key::Space,
+                _ if lower.len() == 1 => Key::Char(lower.chars().next()?),
+                _ => Key::F(lower.strip_prefix('f')?.parse().ok()?),
+            };
+            if let Key::F(n) = key { if !(1..=24).contains(&n) { return None; } }
+            chord.key = key;
+        } else {
+            match lower.as_str() {
+                "ctrl" | "control" => chord.ctrl = true,
+                "alt" | "option" => chord.alt = true,
+                "shift" => chord.shift = true,
+                _ => return None,
+            }
+        }
+    }
+    Some(chord)
+}
+
+/// Resolve a user chord to a virtual-key code. Modifier-only chords are not
+/// supported. Letters and digits map to their ASCII virtual-key codes.
+pub fn vk(chord: Chord) -> Option<u32> {
+    match chord.key {
+        Key::Char(c) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase() as u32),
+        Key::F(n) if (1..=24).contains(&n) => Some(0x70 + u32::from(n) - 1),
+        Key::Space => Some(0x20),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn default_is_valid() {
+        let c = parse(DEFAULT_HOTKEY).unwrap();
+        assert!(c.ctrl && c.alt && !c.shift); assert_eq!(c.key, Key::Space); assert_eq!(vk(c), Some(0x20));
+    }
+    #[test] fn accepts_letters_and_f_keys() {
+        assert_eq!(parse("Shift+F12").unwrap().key, Key::F(12)); assert_eq!(vk(parse("shift+f12").unwrap()), Some(0x7b));
+        assert_eq!(vk(parse("Ctrl+Shift+K").unwrap()), Some(0x4b));
+        assert_eq!(parse("Meta+X"), None); assert_eq!(parse("Ctrl+"), None); assert_eq!(parse("F25"), None);
+    }
+}

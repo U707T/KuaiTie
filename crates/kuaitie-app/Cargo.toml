@@ -1,0 +1,39 @@
+[package]
+name = "kuaitie-app"
+description = "KuaiTie — native Windows quick notes and paste app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "KuaiTie"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:png"]
+logic = ["dep:eframe", "dep:png", "kuaitie-core/rusqlite"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+kuaitie-core = { path = "../kuaitie-core" }
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"], optional = true }
+arboard = { version = "3.6.1", default-features = false, features = ["image-data"], optional = true }
+global-hotkey = "0.7.0"
+rfd = { version = "0.15.4", default-features = false, optional = true }
+png = { version = "0.17.16", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
+windows-sys = { version = "0.59.0", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"], optional = true }
+
+[build-dependencies]
+png = "0.17.16"
+
+[[test]]
+name = "ui_smoke"
+path = "tests/ui_smoke.rs"
+required-features = ["logic"]

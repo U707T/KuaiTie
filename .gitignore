@@ -1,0 +1,10 @@
+/target/
+**/target/
+.kuaite-data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+.research/
+__pycache__/

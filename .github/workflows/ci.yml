@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (runner only)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.85.1
+          rustc --version
+          cargo --version
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Core tests (import, search, tags, pins, images, normalizer)
+        run: cargo test -p kuaitie-core --all-targets
+      - name: App logic tests and offscreen native UI rendering
+        run: cargo test -p kuaitie-app --features logic --test ui_smoke
+      - name: Build desktop and CLI
+        run: cargo build --release --locked --workspace
+      - name: Smoke-test the built CLI against a synthetic backup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .ci-fixture | Out-Null
+          python scripts/make_fixture.py .ci-fixture/backup
+          $cli = '.\target\release\kuaitie-cli.exe'
+          & $cli verify --backup .ci-fixture/backup/backup.json --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli import --backup .ci-fixture/backup/backup.json --data .ci-fixture/data --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli info --data .ci-fixture/data --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli search --data .ci-fixture/data --query 'KuaiTie' --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli export --data .ci-fixture/data --json .ci-fixture/export.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli export --data .ci-fixture/data --sqlite .ci-fixture/export.sqlite
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\release\KuaiTie.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Item .\target\release\KuaiTie.exe).Length -lt 100000) { throw 'native binary missing' }
+      - name: Package portable Windows app and CLI
+        shell: pwsh
+        run: |
+          $bundle = 'dist/KuaiTie-windows-x64'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item target/release/KuaiTie.exe $bundle
+          Copy-Item target/release/kuaitie-cli.exe $bundle
+          Copy-Item README.md,LICENSE,assets/LICENSE.txt,assets/JetBrainsMono-OFL.txt $bundle
+          Copy-Item docs/USAGE.md $bundle
+          Compress-Archive -Path $bundle -DestinationPath dist/KuaiTie-windows-x64.zip -CompressionLevel Optimal
+          Get-FileHash dist/KuaiTie-windows-x64.zip -Algorithm SHA256 | Format-List | Out-File dist/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem $bundle,dist | Select-Object FullName,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KuaiTie-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # The user-facing signed installer is an optional release entry, not created
+  # automatically by this workflow. Portable ZIP is fully self-contained.
