@@ -116,6 +116,23 @@ export --sqlite：items 16715 / tags 13581 / integrity_check = ok
 
 界面视觉验收需要在**物理显示器**（或在远程工具里关闭虚拟显示适配器后）进行；其余行为均已由测试与 CLI 端到端覆盖。
 
+
+### 4.5 最终制品的进程级确认
+
+用 run 50899212252 的制品、以真实迁移库（16,715 条）启动并枚举该进程的全部顶层窗口：
+
+```text
+Window Class              vis=True    <- 主窗口，标题 "KuaiTie · 快贴"
+global_hotkey_app         vis=False   <- 全局热键管理器已初始化
+wgpu Device Class ...     vis=False   <- 实际使用 wgpu(DX12) 后端
+Winit Thread Event Target vis=True
+MSCTFIME UI / IME         vis=False
+（没有 ConsoleWindowClass -> 已确认不再弹出黑色控制台）
+工作集 ≈ 384 MB；关闭后 settings.json 正常写出
+```
+
+要分清它能证明什么：窗口、热键、渲染后端、SQLite、设置持久化都真的初始化成功；它**不能**证明画面内容正确，那仍然受 4.4 的虚拟显示限制。
+
 ## 5. 已由自动化覆盖的行为
 
 - 备份导入：字段校验、重复 ID/正文、标签与附件引用、路径穿越、附件长度与 SHA-256、未引用附件保留、墓碑与存活记录冲突拒绝、失败回滚（SQL 与已发布附件）、导入后 `integrity_check`。
@@ -130,4 +147,4 @@ export --sqlite：items 16715 / tags 13581 / integrity_check = ok
 - 截图在多显示器、混合 DPI、透明窗口场景下的实际画面与内存占用。
 - 16k+ 条真实数据的流畅度与首次迁移耗时（CI 只用合成数据；本地未构建图形界面）。
 - ~~`Cargo.lock` 未提交~~：已由 CI 解析后提交，构建改为 `--locked`；后续升级依赖需显式更新锁文件。
-- 从真实「备忘快贴」备份（`备忘快贴-备份-20261222.json`，16,715 条 / 56 附件）的完整迁移未在本机执行；该文件含个人内容，未上传 CI。
+- 真实备份迁移已在本机执行并通过（见 4.1）；该文件含个人内容，未上传 CI，也未提交进仓库。
