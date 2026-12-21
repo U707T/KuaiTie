@@ -1,6 +1,6 @@
 //! Native interaction layer. All persistence goes through kuaitie-core; the
 //! window never opens the original uTools LevelDB. No network is used.
-use crate::view::{self, Palette};
+use crate::view;
 use anyhow::{anyhow, Result};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use kuaitie_core::{normalize_capture, Engine, Item, Tag};
@@ -65,18 +65,18 @@ impl ImageDraft {
 }
 
 pub struct KuaiTie {
-    engine: Option<Engine>, data_root: PathBuf, db_path: PathBuf, startup_error: Option<String>,
+    engine: Option<Engine>, data_root: PathBuf, startup_error: Option<String>,
     items: Vec<Item>, tags: Vec<(Tag,i64)>, pins: HashMap<String,Vec<String>>, results: Vec<Item>,
     mode: Mode, tag_code: String, query: String, selected: usize, page: usize,
-    batch: bool, batch_ids: HashSet<String>, view: ViewMode, loading: bool, busy: bool,
-    dark: bool, preferred_theme: Option<bool>, palette: Palette,
+    batch: bool, batch_ids: HashSet<String>, view: ViewMode, busy: bool,
+    dark: bool, preferred_theme: Option<bool>,
     dialog: Option<Dialog>, form: Option<NoteForm>, form_key: u64,
     tag_form: String, tag_edit: Option<String>, batch_form: String, batch_tag_query: String, delete_ids: Vec<String>,
     menu_note: Option<(String,egui::Pos2)>, menu_tag: Option<(String,egui::Pos2)>,
     toast: Option<Toast>, textures: HashMap<String,egui::TextureHandle>, code_cache: HashMap<String,std::sync::Arc<egui::Galley>>,
     hotkey: crate::platform::Hotkey, hotkey_input: String, hotkey_saved: bool,
-    focus_search: bool, focus_tag: bool, scroll_to_selected: bool, scroll_reset: bool, last_theme: Option<bool>,
-    show_help: bool, about_open: bool, import_path: String, import_report: Option<String>,
+    focus_search: bool, scroll_to_selected: bool, scroll_reset: bool, last_theme: Option<bool>,
+    show_help: bool, import_path: String, import_report: Option<String>,
     settings: Settings, storage_warning: Option<String>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -101,15 +101,14 @@ impl KuaiTie {
         let mut startup_error=None;
         if let Some(e)=engine.as_ref(){if let Err(err)=e.integrity_check(){startup_error=Some(format!("数据库校验失败：{err:#}"));engine=None;}}
         let mut app=Self{
-            engine,data_root:root,db_path,startup_error,items:Vec::new(),tags:Vec::new(),pins:HashMap::new(),results:Vec::new(),mode:Mode::All,tag_code:String::new(),query:String::new(),selected:0,page:1,batch:false,batch_ids:HashSet::new(),view:ViewMode::Normal,loading:false,busy:false,dark:preferred.unwrap_or(false),preferred_theme:preferred,palette:view::palette(preferred.unwrap_or(false)),
-            dialog:None,form:None,form_key:0,tag_form:String::new(),tag_edit:None,batch_form:String::new(),batch_tag_query:String::new(),delete_ids:Vec::new(),menu_note:None,menu_tag:None,toast:None,textures:HashMap::new(),code_cache:HashMap::new(),hotkey:crate::platform::Hotkey::new(),hotkey_input:settings.hotkey.clone(),hotkey_saved:true,focus_search:true,scroll_to_selected:false,scroll_reset:true,last_theme:preferred,show_help:false,about_open:false,import_path:String::new(),import_report:None,settings,storage_warning:None,
+            engine,data_root:root,startup_error,items:Vec::new(),tags:Vec::new(),pins:HashMap::new(),results:Vec::new(),mode:Mode::All,tag_code:String::new(),query:String::new(),selected:0,page:1,batch:false,batch_ids:HashSet::new(),view:ViewMode::Normal,busy:false,dark:preferred.unwrap_or(false),preferred_theme:preferred,
+            dialog:None,form:None,form_key:0,tag_form:String::new(),tag_edit:None,batch_form:String::new(),batch_tag_query:String::new(),delete_ids:Vec::new(),menu_note:None,menu_tag:None,toast:None,textures:HashMap::new(),code_cache:HashMap::new(),hotkey:crate::platform::Hotkey::new(),hotkey_input:settings.hotkey.clone(),hotkey_saved:true,focus_search:true,scroll_to_selected:false,scroll_reset:true,last_theme:preferred,show_help:false,import_path:String::new(),import_report:None,settings,storage_warning:None,
         };
         if let Err(e)=app.hotkey.register(&app.hotkey_input){app.toast(ToastKind::Warning,format!("{e}；仍可使用窗口内快捷键"));}
         app.refresh(); Ok(app)
     }
     fn toast(&mut self,kind:ToastKind,text:impl Into<String>){self.toast=Some(Toast{text:text.into(),kind,until:Instant::now()+Duration::from_secs(4)});}
     fn error(&mut self,prefix:&str,e:anyhow::Error){self.toast(ToastKind::Error,format!("{prefix}：{e:#}"));}
-    fn p(&self)->Palette{view::palette(self.dark)}
     fn refresh(&mut self){
         let Some(e)=self.engine.as_ref() else{return;};
         let loaded=(||->Result<(Vec<Item>,Vec<(Tag,i64)>,HashMap<String,Vec<String>>)>{
@@ -322,7 +321,7 @@ impl KuaiTie {
         if quit{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
     }
     fn toolbar(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         ui.horizontal_centered(|ui|{
             let search=ui.add_sized([(ui.available_width()-220.0).max(140.0),32.0],TextEdit::singleline(&mut self.query).id(egui::Id::new(SEARCH_ID)).hint_text("搜索正文、备注或代码  /  回车粘贴").margin(Margin::symmetric(14,6)).vertical_align(Align::Center));
             if self.focus_search{search.request_focus();self.focus_search=false;}
@@ -336,7 +335,7 @@ impl KuaiTie {
         });
     }
     fn sidebar(&mut self,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         let total=self.items.len();
         let tagged:i64=self.tags.iter().map(|(_,n)|*n).sum();
         let untagged=(total as i64-tagged).max(0);
@@ -357,12 +356,12 @@ impl KuaiTie {
         });
     }
     fn tag_row(&mut self,ui:&mut Ui,name:&str,count:usize,selected:bool,icon:&str)->bool{
-        let p=self.p();
+        let p=view::palette(self.dark);
         let row=ui.add(egui::Button::new(RichText::new(format!("{icon}  {name}  {count}")).size(13.5).color(if selected{p.on_accent}else{p.muted})).fill(if selected{p.accent}else{Color32::TRANSPARENT}).stroke(Stroke::NONE).corner_radius(CornerRadius::same(5)).min_size(Vec2::new(ui.available_width(),34.0)).wrap_mode(egui::TextWrapMode::Truncate));
         row.clicked()
     }
     fn normal_list(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         let shown=((self.page*view::PAGE).min(self.results.len())) as f32;
         let row=if self.results.iter().take(shown as usize).any(|i|i.code_lang.is_empty()){206.0+10.0}else{154.0+10.0};
         let ids:Vec<String>=self.results.iter().take(shown as usize).map(|i|i.id.clone()).collect();
@@ -410,7 +409,7 @@ impl KuaiTie {
         });
     }
     fn batch_list(&mut self,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         let total=self.results.len();let selected=self.batch_ids.len();let all=total>0&&selected==total;
         let mut checked=all;
         if ui.checkbox(&mut checked,format!("全选  ·  已选 {selected} 条")).changed(){self.batch_ids.clear();if checked{self.batch_ids.extend(self.results.iter().map(|i|i.id.clone()));}}
@@ -431,7 +430,7 @@ impl KuaiTie {
         });
     }
     fn right_rail(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         let has=!self.results.is_empty()&&self.view==ViewMode::Normal;
         ui.with_layout(Layout::top_down(Align::Center),|ui|{
             let send=ui.add_enabled(has,egui::Button::new(RichText::new("➤").size(19.0).color(p.on_accent)).fill(p.accent).corner_radius(CornerRadius::same(22)).min_size(Vec2::splat(44.0))).on_hover_text("执行粘贴（双击记录 / Enter）");
@@ -452,7 +451,7 @@ impl KuaiTie {
         });
     }
     fn main_view(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         match self.view{
             ViewMode::Normal=>{
                 if self.items.is_empty(){
@@ -477,7 +476,7 @@ impl KuaiTie {
         });
     }
     fn note_dialog(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();
+        let p=view::palette(self.dark);
         let options=self.tags.iter().map(|(t,_)|t.clone()).collect::<Vec<_>>();
         let names:HashMap<String,String>=options.iter().map(|t|(t.code.clone(),t.name.clone())).collect();
         let languages=LANGS;
@@ -561,7 +560,7 @@ impl KuaiTie {
         if save{self.save_form(ctx);}
     }
     fn tag_dialog(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();let mut ok=false;let mut cancel=false;
+        let p=view::palette(self.dark);let mut ok=false;let mut cancel=false;
         ui.label(RichText::new("标签名称最多 60 个字符；改名会保留现有条目关联，并更新置顶对应的标签代码。").size(12.5).color(p.muted));
         let resp=ui.add(TextEdit::singleline(&mut self.tag_form).hint_text("标签名称").char_limit(60).margin(Margin::symmetric(9,7)));
         if !resp.has_focus(){resp.request_focus();}
@@ -571,7 +570,7 @@ impl KuaiTie {
         if cancel{self.dialog=None;self.tag_edit=None;}
     }
     fn batch_dialog(&mut self,ctx:&egui::Context,ui:&mut Ui){
-        let p=self.p();let mut ok=false;let mut cancel=false;
+        let p=view::palette(self.dark);let mut ok=false;let mut cancel=false;
         ui.label(format!("为选中的 {} 条记录追加标签（保留原有标签）",self.batch_ids.len()));
         let filter=self.batch_tag_query.to_lowercase();let mut select:Option<String>=None;
         egui::ComboBox::from_id_salt("batch-tag-picker").selected_text(if self.batch_form.is_empty(){"选择已有标签"}else{self.tag_label(&self.batch_form)}).width(300.0).show_ui(ui,|ui|{
@@ -584,7 +583,7 @@ impl KuaiTie {
     }
     fn dialogs(&mut self,ctx:&egui::Context){
         let Some(kind)=self.dialog else{return;};
-        let p=self.p();
+        let p=view::palette(self.dark);
         if ctx.input(|i|i.key_pressed(Key::Escape))&&kind!=Dialog::Note&&kind!=Dialog::Import{self.dialog=None;return;}
         match kind{
             Dialog::Note=>{
@@ -641,7 +640,7 @@ impl KuaiTie {
         }
     }
     fn overlays(&mut self,ctx:&egui::Context){
-        let p=self.p();
+        let p=view::palette(self.dark);
         if self.show_help{
             let mut open=self.show_help;let mut apply_hotkey=false;
             egui::Window::new("KuaiTie 快捷键与设置").open(&mut open).collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
@@ -678,16 +677,16 @@ fn default_data_root()->PathBuf{
     if let Some(local)=std::env::var_os("LOCALAPPDATA"){PathBuf::from(local).join("KuaiTie")}else{std::env::current_dir().unwrap_or_else(|_|PathBuf::from(".")).join(".kuaite-data")}
 }
 impl eframe::App for KuaiTie{
-    fn clear_color(&self,_visuals:&egui::Visuals)->[f32;4]{let c=self.p().bg;c.to_normalized_gamma_f32()}
+    fn clear_color(&self,_visuals:&egui::Visuals)->[f32;4]{let c=view::palette(self.dark).bg;c.to_normalized_gamma_f32()}
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         if self.preferred_theme.is_none(){if let Some(system)=ctx.system_theme(){let dark=system==egui::Theme::Dark;if self.last_theme!=Some(dark){self.dark=dark;self.last_theme=Some(dark);}}}
         if let Some(dark)=self.preferred_theme{self.dark=dark;}
-        view::theme(ctx,self.dark);self.palette=self.p();
+        view::theme(ctx,self.dark);
         self.load_scroll_cleared(ctx);
         self.poll_hotkey(ctx);
         self.load_textures(ctx);
         self.keyboard(ctx);
-        let p=self.p();
+        let p=view::palette(self.dark);
         Frame::new().fill(p.bg).inner_margin(Margin::same(0)).show(ctx,|ui|{
             egui::TopBottomPanel::top("kuaite-topbar").frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14,10))).show_inside(ui,|ui|self.toolbar(ctx,ui));
             egui::SidePanel::left("kuaite-sidebar").resizable(true).default_width(182.0).width_range(148.0..=310.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10,8))).show_inside(ui,|ui|{

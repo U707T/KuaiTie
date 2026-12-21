@@ -2,18 +2,11 @@
 //! builds this module with egui alone (no OS, SQLite or network services).
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 #[allow(unused_imports)]
-use eframe::egui::Widget;
 use kuaitie_core::{Item, Tag};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const PAGE: usize = 12;
-pub const LIGHT_BG: Color32 = Color32::from_rgb(244, 244, 244);
-pub const DARK_BG: Color32 = Color32::from_rgb(48, 49, 51);
-pub const BLUE: Color32 = Color32::from_rgb(63, 81, 181);
-pub const DARK_BLUE: Color32 = Color32::from_rgb(144, 202, 249);
-pub const GREEN: Color32 = Color32::from_rgb(56, 142, 60);
-pub const PINK: Color32 = Color32::from_rgb(245, 0, 87);
 pub const AMBER: Color32 = Color32::from_rgb(250, 159, 35);
 pub const ERROR: Color32 = Color32::from_rgb(211, 47, 47);
 
@@ -26,8 +19,8 @@ pub struct Palette {
     pub selected: Color32, pub input: Color32, pub tag_hover: Color32,
 }
 pub fn palette(dark: bool) -> Palette {
-    if dark { Palette { dark, bg:DARK_BG, card:Color32::from_rgb(56,57,59), text:Color32::from_rgb(240,240,240), muted:Color32::from_rgb(183,183,183), line:Color32::from_rgb(82,83,86), accent:DARK_BLUE, on_accent:Color32::from_rgb(17,31,46), selected:Color32::from_rgb(244,143,177), input:Color32::from_rgb(64,65,68), tag_hover:Color32::from_rgb(70,71,75) } }
-    else { Palette { dark, bg:LIGHT_BG, card:Color32::WHITE, text:Color32::from_rgb(38,38,38), muted:Color32::from_rgb(119,119,119), line:Color32::from_rgb(230,230,230), accent:BLUE, on_accent:Color32::WHITE, selected:PINK, input:Color32::from_rgb(242,242,242), tag_hover:Color32::from_rgb(232,232,232) } }
+    if dark { Palette { dark, bg:Color32::from_rgb(48,49,51), card:Color32::from_rgb(56,57,59), text:Color32::from_rgb(240,240,240), muted:Color32::from_rgb(183,183,183), line:Color32::from_rgb(82,83,86), accent:Color32::from_rgb(144,202,249), on_accent:Color32::from_rgb(17,31,46), selected:Color32::from_rgb(244,143,177), input:Color32::from_rgb(64,65,68), tag_hover:Color32::from_rgb(70,71,75) } }
+    else { Palette { dark, bg:Color32::from_rgb(244,244,244), card:Color32::WHITE, text:Color32::from_rgb(38,38,38), muted:Color32::from_rgb(119,119,119), line:Color32::from_rgb(230,230,230), accent:Color32::from_rgb(63,81,181), on_accent:Color32::WHITE, selected:Color32::from_rgb(245,0,87), input:Color32::from_rgb(242,242,242), tag_hover:Color32::from_rgb(232,232,232) } }
 }
 
 pub fn install(ctx: &egui::Context) {
