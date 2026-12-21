@@ -2,7 +2,7 @@
 //! window never opens the original uTools LevelDB. No network is used.
 use crate::view;
 use anyhow::{anyhow, Result};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 use kuaitie_core::{normalize_capture, Engine, Item, Tag};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
