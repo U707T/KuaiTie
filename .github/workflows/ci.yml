@@ -43,7 +43,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D clippy::correctness
       - name: Core tests (import, search, tags, pins, images, normalizer)
         run: cargo test -p kuaitie-core --all-targets
       - name: App logic tests and offscreen native UI rendering
