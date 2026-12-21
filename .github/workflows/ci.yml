@@ -179,7 +179,7 @@ jobs:
           if (Test-Path .ci-fixture/x.json) { throw 'refused export still wrote a file' }
 
           # The --json export is a read-only snapshot, not an import source.
-          Expect-Refusal @('import', '--backup', '.ci-fixture/export.json', '--data', '.ci-fixture/data-from-export') '导入失败'
+          Expect-Refusal @('import', '--backup', '.ci-fixture/export.json', '--data', '.ci-fixture/data-from-export') '无法导入'
 
           & .\target\release\KuaiTie.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
