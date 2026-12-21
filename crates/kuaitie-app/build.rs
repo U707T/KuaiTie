@@ -11,7 +11,7 @@ fn main() {
     let mut decoder = png::Decoder::new(std::io::BufReader::new(input));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().expect("valid PNG");
-    let mut rgba = vec![0; reader.output_buffer_size().expect("RGBA buffer size")];
+    let mut rgba = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut rgba).expect("RGBA pixels");
     assert_eq!(info.color_type, png::ColorType::Rgba);
     assert_eq!(info.bit_depth, png::BitDepth::Eight);
