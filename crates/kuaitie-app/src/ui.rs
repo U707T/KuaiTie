@@ -293,17 +293,6 @@ impl KuaiTie {
     }
     pub fn new_with_root(ctx: &egui::Context, root: PathBuf) -> Result<Self> {
         view::install(ctx);
-        // Some virtual display drivers report a DPI scale that does not match
-        // the window they actually create, which leaves the GPU surface blank.
-        // KUAITE_PPP pins egui's pixels-per-point so the framebuffer and the
-        // window agree; unset means "trust the platform".
-        if let Ok(value) = std::env::var("KUAITE_PPP") {
-            if let Ok(ppp) = value.parse::<f32>() {
-                if ppp.is_finite() && (0.5..=4.0).contains(&ppp) {
-                    ctx.set_pixels_per_point(ppp);
-                }
-            }
-        }
         let db_path = root.join("kuaitie.db");
         let settings = load_settings(&root.join("settings.json"));
         let preferred = settings
@@ -2617,23 +2606,6 @@ impl eframe::App for KuaiTie {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = f.write_all(line.as_bytes());
             }
-        }
-        // KUAITE_MIN_UI=1 draws one trivial panel, proving the window/renderer
-        // path works independently of the real layout.
-        if std::env::var_os("KUAITE_MIN_UI").is_some() {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let rect = ui.max_rect();
-                ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(220, 30, 30));
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "MIN UI OK",
-                    egui::FontId::proportional(48.0),
-                    egui::Color32::WHITE,
-                );
-            });
-            ctx.request_repaint();
-            return;
         }
         self.load_scroll_cleared(ctx);
         self.poll_hotkey(ctx);

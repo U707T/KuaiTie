@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 //! KuaiTie is a native Windows application. Source and tests are built only
 //! on CI, never by installing or invoking Rust on the user's computer.
 mod hotkeys;
@@ -10,30 +11,6 @@ mod view;
 #[cfg(all(feature = "logic", not(feature = "desktop")))]
 #[path = "view.rs"]
 mod view;
-
-#[cfg(feature = "desktop")]
-struct BareApp;
-#[cfg(feature = "desktop")]
-impl eframe::App for BareApp {
-    fn clear_color(&self, _v: &eframe::egui::Visuals) -> [f32; 4] {
-        [0.1, 0.1, 0.1, 1.0]
-    }
-    fn update(&mut self, ctx: &eframe::egui::Context, _f: &mut eframe::Frame) {
-        eframe::egui::CentralPanel::default().show(ctx, |ui| {
-            let rect = ui.max_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, eframe::egui::Color32::from_rgb(220, 30, 30));
-            ui.painter().text(
-                rect.center(),
-                eframe::egui::Align2::CENTER_CENTER,
-                "BARE OK",
-                eframe::egui::FontId::proportional(48.0),
-                eframe::egui::Color32::WHITE,
-            );
-        });
-        ctx.request_repaint();
-    }
-}
 
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "desktop")]
@@ -64,15 +41,6 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             }
         };
-        if std::env::var_os("KUAITE_BARE").is_some() {
-            eframe::run_native(
-                "KuaiTie bare",
-                make_options(eframe::Renderer::Glow, app_icon.clone()),
-                Box::new(|_cc| Ok(Box::new(BareApp))),
-            )
-            .map_err(|e| anyhow::anyhow!("裸界面启动失败：{e}"))?;
-            return Ok(());
-        }
         let preferred = if prefer_wgpu { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
         let first = eframe::run_native(
             "KuaiTie",
