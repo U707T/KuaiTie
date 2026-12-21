@@ -30,17 +30,28 @@ pub fn set_clipboard(data: ClipboardData) -> Result<()> {
 
 #[cfg(all(feature = "desktop", windows))]
 pub fn paste_foreground() {
-    // Let the native window hide and focus return to the previous application.
-    std::thread::sleep(std::time::Duration::from_millis(140));
+    // The caller already waited for the OS to hide KuaiTie's window and to give
+    // focus back to the previous application.
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_V};
-    let key = |vk: u16, flags: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { ki: windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-    // Avoid injecting V while the user is still physically holding a modifier.
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT;
+    // Never inject V while a physical modifier is down: Ctrl/Alt+V is a
+    // different shortcut and would act on the wrong window.
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
-    let held = [VK_LSHIFT,VK_RSHIFT,VK_LCONTROL,VK_RCONTROL,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN].into_iter().any(|k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0);
-    if held { return; }
+    let held = || [VK_LSHIFT,VK_RSHIFT,VK_LCONTROL,VK_RCONTROL,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN].into_iter().any(|k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0);
+    // The hotkey chord is normally still held when the paste is scheduled, so
+    // wait up to ~400 ms for the user to release it instead of dropping the
+    // paste silently.
+    for _ in 0..20 { if !held() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    if held() { return; }
+    let key = |vk: u16, flags: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
     let inputs = [key(VK_CONTROL,0), key(VK_MENU,0), key(VK_V,0), key(VK_V,KEYEVENTF_KEYUP), key(VK_MENU,KEYEVENTF_KEYUP), key(VK_CONTROL,KEYEVENTF_KEYUP)];
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
 }
+
+/// Non-Windows desktop builds keep the same call site; there is no synthetic
+/// Ctrl+V to send, so the copy still happens and only the paste is skipped.
+#[cfg(all(feature = "desktop", not(windows)))]
+pub fn paste_foreground() {}
 
 #[cfg(feature = "desktop")]
 pub struct Hotkey {
@@ -67,9 +78,17 @@ impl Hotkey {
         let mut guard = self.manager.lock().map_err(|_| anyhow!("热键锁失效"))?;
         if guard.is_none() { *guard = Some(global_hotkey::GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?); }
         let mgr = guard.as_ref().unwrap();
-        if let Some(old) = self.current { let _=mgr.unregister(old); }
+        let previous=self.current;
+        if let Some(old) = previous { let _=mgr.unregister(old); }
         self.current=None; self.id=None;
-        mgr.register(hk).map_err(|_| anyhow!("热键已被其他程序占用：{label}"))?;
+        if mgr.register(hk).is_err() {
+            // Keep the previously working chord instead of leaving the user
+            // without any global hotkey after a failed edit.
+            let restored=match previous {Some(old)=>mgr.register(old).is_ok(),None=>false};
+            if let (true,Some(old))=(restored,previous) {self.current=Some(old);self.id=Some(old.id());}
+            let message=if restored {format!("热键已被其他程序占用：{label}，已恢复原热键")} else {format!("热键已被其他程序占用：{label}")};
+            return Err(anyhow!(message));
+        }
         self.current=Some(hk); self.id=Some(hk.id()); Ok(())
     }
 }
@@ -81,17 +100,28 @@ impl Drop for Hotkey { fn drop(&mut self) { if let Ok(guard)=self.manager.lock()
 #[cfg(all(feature = "desktop", windows))]
 pub fn capture_screen() -> Result<(usize,usize,Vec<u8>, &'static str)> {
     use windows_sys::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY, CAPTUREBLT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    let (w,h)=(unsafe { GetSystemMetrics(SM_CXSCREEN) },unsafe { GetSystemMetrics(SM_CYSCREEN) });
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    // The whole virtual desktop, so a screenshot on a second monitor (or a
+    // monitor left of the primary one, i.e. negative origin) is not cropped.
+    let (mut x,mut y)=(unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) });
+    let (mut w,mut h)=(unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) });
+    if w<=0 || h<=0 {x=0;y=0;w=unsafe { GetSystemMetrics(SM_CXSCREEN) };h=unsafe { GetSystemMetrics(SM_CYSCREEN) };}
     if w<=0 || h<=0 {bail!("无法读取屏幕尺寸");}
     let nbytes=usize::try_from(w as i64*h as i64*4).map_err(|_|anyhow!("屏幕尺寸溢出"))?;
-    if nbytes>64*1024*1024 {bail!("屏幕截图超过 64 MB 内存上限");}
+    if nbytes>64*1024*1024 {
+        // Very wide desktops: fall back to the primary monitor instead of
+        // refusing the whole feature.
+        x=0;y=0;w=unsafe { GetSystemMetrics(SM_CXSCREEN) };h=unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let primary=usize::try_from(w as i64*h as i64*4).map_err(|_|anyhow!("屏幕尺寸溢出"))?;
+        if w<=0 || h<=0 || primary>64*1024*1024 {bail!("屏幕截图超过 64 MB 内存上限");}
+    }
+    let nbytes=usize::try_from(w as i64*h as i64*4).map_err(|_|anyhow!("屏幕尺寸溢出"))?;
     unsafe {
         let screen=GetDC(std::ptr::null_mut()); if screen.is_null(){bail!("无法访问屏幕");}
         let mem=CreateCompatibleDC(screen); let bmp=CreateCompatibleBitmap(screen,w,h);
         if mem.is_null()||bmp.is_null(){if !bmp.is_null(){DeleteObject(bmp);} if !mem.is_null(){DeleteDC(mem);} ReleaseDC(std::ptr::null_mut(),screen);bail!("截图缓冲创建失败");}
         let old=SelectObject(mem,bmp);
-        let copied=BitBlt(mem,0,0,w,h,screen,0,0,SRCCOPY|CAPTUREBLT);
+        let copied=BitBlt(mem,0,0,w,h,screen,x,y,SRCCOPY|CAPTUREBLT);
         SelectObject(mem,old);
         let mut info: BITMAPINFO=std::mem::zeroed();
         info.bmiHeader.biSize=std::mem::size_of::<BITMAPINFOHEADER>() as u32;

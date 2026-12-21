@@ -1,5 +1,8 @@
 name: CI
 
+# Verification only: this workflow never publishes a Release. The portable ZIP
+# is produced as a workflow artifact and nothing else.
+
 on:
   push:
     branches: [main]
@@ -9,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -17,23 +24,55 @@ env:
 jobs:
   verify:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Rust toolchain (runner only)
+
+      - name: Guard tracked files (no credentials, databases or real backups)
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+          $ErrorActionPreference = 'Stop'
+          $data = @(git ls-files | Where-Object { $_ -match '\.(db|db-wal|db-shm|sqlite|sqlite3|log|zip|exe|pdb)$' })
+          if ($data.Count -gt 0) { throw "tracked data or binary files: $($data -join ', ')" }
+          $pattern = 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{24,}'
+          $hits = @(git grep -lIE $pattern -- .)
+          if ($LASTEXITCODE -eq 1) { Write-Host 'no credential-like patterns in tracked files' }
+          elseif ($LASTEXITCODE -ne 0) { throw 'git grep failed' }
+          elseif ($hits.Count -gt 0) { throw "credential-like pattern in: $($hits -join ', ')" }
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Rust toolchain (runner only, honours rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Installs the channel/components declared in rust-toolchain.toml
+          # (channel = "stable", profile = minimal, rustfmt + clippy); idempotent.
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
+
       - name: Format Rust sources on runner
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo fmt --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path .ci-artifacts | Out-Null
           git diff -- '*.rs' | Set-Content -Path .ci-artifacts/rustfmt.patch -Encoding utf8
           git diff --stat -- '*.rs'
+
       - name: Save formatting patch for local review
         if: always()
         uses: actions/upload-artifact@v4
@@ -42,47 +81,127 @@ jobs:
           path: .ci-artifacts/rustfmt.patch
           if-no-files-found: ignore
           retention-days: 3
+
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D clippy::correctness
+
       - name: Core tests (import, search, tags, pins, images, normalizer)
         run: cargo test -p kuaitie-core --all-targets
+
       - name: App logic tests and offscreen native UI rendering
         run: cargo test -p kuaitie-app --features logic --test ui_smoke
+
+      - name: App unit tests (hotkey parser)
+        run: cargo test -p kuaitie-app --features logic --bins
+
       - name: Build desktop and CLI
         run: cargo build --release --workspace
-      - name: Smoke-test the built CLI against a synthetic backup
+
+      - name: CLI smoke test against synthetic fixtures
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $cli = (Resolve-Path '.\target\release\kuaitie-cli.exe').Path
           New-Item -ItemType Directory -Force -Path .ci-fixture | Out-Null
+
+          python --version
           python scripts/make_fixture.py .ci-fixture/backup
-          $cli = '.\target\release\kuaitie-cli.exe'
-          & $cli verify --backup .ci-fixture/backup/backup.json --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $cli import --backup .ci-fixture/backup/backup.json --data .ci-fixture/data --json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $cli info --data .ci-fixture/data --json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $cli search --data .ci-fixture/data --query 'KuaiTie' --json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $cli export --data .ci-fixture/data --json .ci-fixture/export.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $cli export --data .ci-fixture/data --sqlite .ci-fixture/export.sqlite
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          function Invoke-Cli {
+            param([string[]]$CliArgs)
+            & $cli @CliArgs
+            if ($LASTEXITCODE -ne 0) { throw ("kuaitie-cli " + ($CliArgs -join ' ') + " failed: " + $LASTEXITCODE) }
+          }
+          function Expect-Refusal {
+            param([string[]]$CliArgs, [string]$Pattern)
+            $output = (& $cli @CliArgs 2>&1 | Out-String)
+            $code = $LASTEXITCODE
+            if ($code -eq 0) { throw ("expected a non-zero exit: " + ($CliArgs -join ' ')) }
+            if ($output -notmatch $Pattern) { throw ("expected '" + $Pattern + "' but got: " + $output.Trim()) }
+            Write-Host ("refused as expected: " + $output.Trim())
+          }
+
+          # Read-only verification of the valid fixture.
+          $verify = (& $cli verify --backup .ci-fixture/backup/backup.json --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'verify failed' }
+          if ($verify.counts.items -ne 8) { throw "unexpected verified item count: $($verify.counts.items)" }
+          if ($verify.counts.attachments -ne 4) { throw "unexpected verified attachment count: $($verify.counts.attachments)" }
+          if ($verify.counts.referenced_attachments -ne 3) { throw "unexpected referenced attachment count: $($verify.counts.referenced_attachments)" }
+
+          # Import into a brand-new directory; warnings must survive --json.
+          Invoke-Cli @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/data', '--json')
+          $imported = (& $cli info --data .ci-fixture/data --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'info failed' }
+          if ($imported.items -ne 8) { throw "unexpected imported item count: $($imported.items)" }
+          if ($imported.attachments -ne 4) { throw "unexpected imported attachment count: $($imported.attachments)" }
+          if ($imported.referenced_attachments -ne 3) { throw "unexpected referenced count: $($imported.referenced_attachments)" }
+          $stored = @(Get-ChildItem .ci-fixture/data/attachments -File)
+          if ($stored.Count -ne 4) { throw "expected 4 stored attachment blobs, got $($stored.Count)" }
+
+          # Importing again must refuse instead of silently replacing data.
+          Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/data') '已有数据库|非空'
+          # The negative fixture carries a duplicated body and must be rejected.
+          Expect-Refusal @('verify', '--backup', '.ci-fixture/backup/backup-duplicate.json') '重复正文'
+          Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup-duplicate.json', '--data', '.ci-fixture/data-duplicate') '重复正文'
+
+          # Both option spellings must behave identically.
+          $equals = (& $cli info "--data=.ci-fixture/data" --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw '--data=DIR failed' }
+          if ($equals.items -ne 8) { throw "unexpected item count via --data=DIR: $($equals.items)" }
+          $duplicated = (& $cli search --data .ci-fixture/data --query KuaiTie --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'search failed' }
+          if (-not $duplicated) { throw 'search found no fixture item' }
+          $untagged = (& $cli search --data .ci-fixture/data --tag empty --json | ConvertFrom-Json)
+          if (-not $untagged) { throw 'no untagged fixture item found' }
+
+          # Bad input must be refused with a usable message, not a silent default.
+          Expect-Refusal @('search', '--data', '.ci-fixture/data', '--limit', 'abc') '正整数'
+          Expect-Refusal @('search', '--data', '.ci-fixture/data', '--limit', '0') '大于 0'
+          Expect-Refusal @('info', '--data', '.ci-fixture/data', '--unknown') '未知选项'
+          Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup.json') '缺少'
+          Expect-Refusal @('info', '--data', '.ci-fixture/absent') '没有 kuaitie.db'
+          if (Test-Path .ci-fixture/absent) { throw 'info created a database for a missing data directory' }
+
+          # Exports are atomic but never overwrite an existing file.
+          Invoke-Cli @('export', '--data', '.ci-fixture/data', '--json', '.ci-fixture/export.json')
+          Expect-Refusal @('export', '--data', '.ci-fixture/data', '--json', '.ci-fixture/export.json') '已存在'
+          $snapshot = Get-Content .ci-fixture/export.json -Raw | ConvertFrom-Json
+          if (@($snapshot.items).Count -ne 8) { throw 'JSON export lost items' }
+          Invoke-Cli @('export', '--data', '.ci-fixture/data', '--sqlite', '.ci-fixture/export.sqlite')
+          Expect-Refusal @('export', '--data', '.ci-fixture/data', '--sqlite', '.ci-fixture/export.sqlite') '已存在'
+          Expect-Refusal @('export', '--data', '.ci-fixture/data', '--json', '.ci-fixture/x.json', '--sqlite', '.ci-fixture/y.sqlite') '只能选一个'
+          if (Test-Path .ci-fixture/x.json) { throw 'refused export still wrote a file' }
+
+          # The --json export is a read-only snapshot, not an import source.
+          Expect-Refusal @('import', '--backup', '.ci-fixture/export.json', '--data', '.ci-fixture/data-from-export') '导入失败'
+
           & .\target\release\KuaiTie.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-Item .\target\release\KuaiTie.exe).Length -lt 100000) { throw 'native binary missing' }
+
       - name: Package portable Windows app and CLI
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $bundle = 'dist/KuaiTie-windows-x64'
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
           Copy-Item target/release/KuaiTie.exe $bundle
           Copy-Item target/release/kuaitie-cli.exe $bundle
-          Copy-Item README.md,LICENSE,assets/LICENSE.txt,assets/JetBrainsMono-OFL.txt $bundle
+          Copy-Item README.md,LICENSE $bundle
+          Copy-Item assets/LICENSE.txt,assets/JetBrainsMono-OFL.txt $bundle
           Copy-Item docs/USAGE.md $bundle
+          $expected = @('KuaiTie.exe', 'kuaitie-cli.exe', 'README.md', 'LICENSE', 'LICENSE.txt', 'JetBrainsMono-OFL.txt', 'USAGE.md')
+          $actual = @(Get-ChildItem $bundle -File | ForEach-Object Name | Sort-Object)
+          $missing = @($expected | Where-Object { $actual -notcontains $_ })
+          if ($missing.Count -gt 0) { throw "bundle is missing: $($missing -join ', ')" }
+          $junk = @(Get-ChildItem $bundle -Recurse -File | Where-Object { $_.Extension -in '.rs', '.js', '.json', '.toml', '.db', '.log', '.pdb' })
+          if ($junk.Count -gt 0) { throw "bundle contains non-runtime files: $(($junk | ForEach-Object Name) -join ', ')" }
           Compress-Archive -Path $bundle -DestinationPath dist/KuaiTie-windows-x64.zip -CompressionLevel Optimal
           Get-FileHash dist/KuaiTie-windows-x64.zip -Algorithm SHA256 | Format-List | Out-File dist/SHA256SUMS.txt -Encoding ascii
           Get-ChildItem $bundle,dist | Select-Object FullName,Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: KuaiTie-windows-x64
@@ -90,5 +209,5 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The user-facing signed installer is an optional release entry, not created
-  # automatically by this workflow. Portable ZIP is fully self-contained.
+  # No release job: the signed installer is an optional manual step outside this
+  # workflow, and the portable ZIP above is fully self-contained.

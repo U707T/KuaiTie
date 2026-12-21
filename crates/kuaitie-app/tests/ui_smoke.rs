@@ -17,6 +17,7 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
 
 #[test] fn fonts_and_both_themes_render_native_shapes(){
     let c=ctx();
+    let mut uploaded=0;
     for dark in [false,true]{
         view::theme(&c,dark);
         let p=view::palette(dark);
@@ -30,8 +31,11 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
             });
         });
         assert!(!output.shapes.is_empty());
-        assert!(output.textures_delta.set.len()>0,"font atlas should upload glyphs");
+        // The atlas is only re-uploaded when new glyphs appear, so count across
+        // both themes instead of demanding an upload on every pass.
+        uploaded+=output.textures_delta.set.len();
     }
+    assert!(uploaded>0,"font atlas should upload glyphs");
 }
 
 #[test] fn cards_text_code_image_batch_and_pin(){
@@ -39,16 +43,16 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
     let p=view::palette(false);
     let mut textures=HashMap::new();
     let img=image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(32,20,image::Rgba([255,140,30,255])));
-    let rgba=img.to_rgba8();let tex=c.load_texture("test-img",egui::ColorImage::from_rgba_unmultiplied([32,20],rgba.as_ref()),egui::TextureOptions::LINEAR);
+    let rgba=img.to_rgba8();let tex=c.load_texture("test-img",egui::ColorImage::from_rgba_unmultiplied([32,20],rgba.as_raw()),egui::TextureOptions::LINEAR);
     textures.insert("digest".into(),tex);
     let mut cache=HashMap::new();
     let samples=[item("text","第一行\n第二行 with long text",""),item("text","fn main() {\n  // colored preview\n  let n = 42;\n}","rust"),item("image","","")];
     let output=c.run(RawInput::default(),|ctx|{
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ctx,|ui|{
-            for (i,sample) in samples.iter().enumerate(){let r=view::note_card(ui,sample,view::CardState{selected:i==1,pinned:i==1,batch:i==2,checked:i==2,palette:p,_marker:std::marker::PhantomData},&textures,&mut cache);assert!(!r.clicked());}
+            for (i,sample) in samples.iter().enumerate(){let r=view::note_card(ui,sample,view::CardState{selected:i==1,pinned:i==1,batch:i==2,checked:i==2,palette:p,_marker:std::marker::PhantomData},&textures,&mut cache);assert!(!r.clicked);assert!(!r.secondary_clicked);assert!(r.rect.is_positive());}
             view::badge(ui,"Rust",p.accent);
             view::status_banner(ui,"标题","合成说明",p);
-            assert_eq!(view::chip(ui,"合成标签",p.accent).clicked(),false);
+            assert!(!view::chip(ui,"合成标签",p.accent).clicked());
         });
     });
     assert!(!output.shapes.is_empty());assert!(!cache.is_empty());
@@ -69,7 +73,8 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
 }
 
 #[test] fn code_layout_handles_empty_and_large_content_without_panicking(){
-    let c=ctx();let _=c.run(RawInput::default(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{for (text,lang) in [("", "rust"),("hello\r\nworld", "rust"),(&"x".repeat(100_000),"rust")]{let g=view::render_code(ui,text,lang,420.0,view::palette(false));assert!(g.size().x.is_finite()&&g.size().y.is_finite());}});});
+    let c=ctx();let large="x".repeat(100_000);
+    let _=c.run(RawInput::default(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{for (text,lang) in [("", "rust"),("hello\r\nworld", "rust"),(large.as_str(),"rust")]{let g=view::render_code(ui,text,lang,420.0,view::palette(false));assert!(g.size().x.is_finite()&&g.size().y.is_finite());}});});
 }
 
 #[test] fn fixture_engine_imports_all_kinds_without_leaking_tombstones_into_list(){
@@ -77,11 +82,11 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
     let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
     let backup=dir.join("backup.json");
     // Build a small equivalent snapshot in memory for CI independence from Python.
-    let mut e=Engine::open(&dir.join("k.db")).unwrap();
+    let e=Engine::open(&dir.join("k.db")).unwrap();
     let t=e.add_tag("合成标签").unwrap();
     let i=e.add_text("KuaiTie 原生渲染\n第二行","备注",&[t.code.clone()],"rust").unwrap();
     e.add_image_bytes(b"\x89PNG\r\n\x1a\nsynthetic","image/png","橙色图片",&[t.code.clone()]).unwrap();
-    let found=e.query("kuaitie","",&12).unwrap();assert_eq!(found[0].id,i.id);
+    let found=e.query("kuaitie","",12).unwrap();assert_eq!(found[0].id,i.id);
     assert!(e.export_json(&backup).is_ok());assert!(backup.exists());
     drop(e);let _=std::fs::remove_dir_all(&dir);
 }

@@ -30,6 +30,10 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("桌面启动失败：{e}"))?;
     }
     #[cfg(not(feature = "desktop"))]
-    { let _ = args; }
+    {
+        // `logic`-only builds compile the pure helpers plus the offscreen UI
+        // tests; there is no window to open in that configuration.
+        println!("KuaiTie {}（本次构建未启用 desktop 特性，无桌面界面）", env!("CARGO_PKG_VERSION"));
+    }
     Ok(())
 }

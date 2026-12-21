@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-kuaitie-core = { path = "../kuaitie-core" }
+# The CLI needs the SQLite engine, so request the feature explicitly instead of
+# depending on kuaitie-core's default features being enabled by someone else.
+kuaitie-core = { path = "../kuaitie-core", features = ["rusqlite"] }
 serde.workspace = true
 serde_json.workspace = true

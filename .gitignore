@@ -1,10 +1,17 @@
 /target/
 **/target/
 .kuaite-data/
+/dist/
+.ci-fixture/
+.ci-artifacts/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.log
+*.zip
 .DS_Store
 .research/
 __pycache__/

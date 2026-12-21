@@ -14,7 +14,9 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:chrono"]
-logic = ["dep:eframe", "kuaitie-core/rusqlite"]
+# `logic` builds the offscreen UI tests on their own, so it also needs the
+# `image` crate that `tests/ui_smoke.rs` uses for synthetic fixtures.
+logic = ["dep:eframe", "dep:image", "kuaitie-core/rusqlite"]
 
 [dependencies]
 anyhow.workspace = true

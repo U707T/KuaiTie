@@ -19,7 +19,9 @@ pub fn parse(input: &str) -> Option<Chord> {
                 _ if lower.len() == 1 => Key::Char(lower.chars().next()?),
                 _ => Key::F(lower.strip_prefix('f')?.parse().ok()?),
             };
-            if let Key::F(n) = key { if !(1..=24).contains(&n) { return None; } }
+            // RegisterHotKey cannot bind the F13–F24 codes on ordinary
+            // keyboards, so the parser only accepts the reachable F1–F12.
+            if let Key::F(n) = key { if !(1..=12).contains(&n) { return None; } }
             chord.key = key;
         } else {
             match lower.as_str() {
@@ -38,7 +40,7 @@ pub fn parse(input: &str) -> Option<Chord> {
 pub fn vk(chord: Chord) -> Option<u32> {
     match chord.key {
         Key::Char(c) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase() as u32),
-        Key::F(n) if (1..=24).contains(&n) => Some(0x70 + u32::from(n) - 1),
+        Key::F(n) if (1..=12).contains(&n) => Some(0x70 + u32::from(n) - 1),
         Key::Space => Some(0x20),
         _ => None,
     }
@@ -54,6 +56,6 @@ mod tests {
     #[test] fn accepts_letters_and_f_keys() {
         assert_eq!(parse("Shift+F12").unwrap().key, Key::F(12)); assert_eq!(vk(parse("shift+f12").unwrap()), Some(0x7b));
         assert_eq!(vk(parse("Ctrl+Shift+K").unwrap()), Some(0x4b));
-        assert_eq!(parse("Meta+X"), None); assert_eq!(parse("Ctrl+"), None); assert_eq!(parse("F25"), None);
+        assert_eq!(parse("Meta+X"), None); assert_eq!(parse("Ctrl+"), None); assert_eq!(parse("F13"), None); assert_eq!(parse("F25"), None);
     }
 }

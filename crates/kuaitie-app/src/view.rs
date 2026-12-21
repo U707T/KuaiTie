@@ -143,10 +143,13 @@ pub fn copy_feedback(_text:&str,ok:bool)->(String,Color32){(if ok{"已复制"}el
 
 /// Custom note card, used with either SQLite data or synthetic preview data.
 pub struct CardState<'a>{pub selected:bool,pub pinned:bool,pub batch:bool,pub checked:bool,pub palette:Palette,pub _marker:std::marker::PhantomData<&'a Item>}
-pub struct CardResponse {pub clicked:bool,pub double_clicked:bool,pub toggled:bool,pub copy_line:Option<String>,pub open_image:bool}
+pub struct CardResponse {
+    pub clicked: bool, pub double_clicked: bool, pub secondary_clicked: bool,
+    pub toggled: bool, pub copy_line: Option<String>, pub open_image: bool, pub rect: Rect,
+}
 pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::collections::HashMap<String,egui::TextureHandle>,code_cache:&mut std::collections::HashMap<String,Arc<Galley>>)->CardResponse{
     let p=state.palette;
-    let mut response=CardResponse{clicked:false,double_clicked:false,toggled:false,copy_line:None,open_image:false};
+    let mut response=CardResponse{clicked:false,double_clicked:false,secondary_clicked:false,toggled:false,copy_line:None,open_image:false,rect:Rect::NOTHING};
     ui.horizontal(|ui|{
         if state.batch {
             ui.allocate_ui_with_layout(Vec2::new(160.0,32.0),Layout::right_to_left(Align::Center),|ui|{
@@ -161,7 +164,6 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::
         let frame=egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(0));
         let result=frame.show(ui,|ui|{
             ui.set_width(avail);
-            let card_rect=ui.max_rect();
             let height=if item.kind=="image"{if item.remark.is_empty(){126.0}else{148.0}}else{
                 let content=if item.code_lang.is_empty(){item.content.chars().take(1000).collect::<String>()}else{item.content.chars().take(1400).collect::<String>()};
                 let font=if item.code_lang.is_empty(){font(14.0)}else{mono(12.4)};
@@ -216,6 +218,8 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::
         let inner=result.inner;
         response.clicked|=inner.clicked();
         response.double_clicked|=inner.double_clicked();
+        response.secondary_clicked|=inner.secondary_clicked();
+        response.rect=inner.rect;
         // Draw the focus ring outside the content so it never covers text.
         let stroke=Stroke::new(2.0_f32,bg);
         ui.painter().rect_stroke(inner.rect.expand(1.0),CornerRadius::same(6),stroke,egui::StrokeKind::Outside);

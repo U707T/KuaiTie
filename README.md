@@ -8,7 +8,7 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 
 在 [GitHub Actions](https://github.com/U707T/KuaiTie/actions/workflows/ci.yml) 查看每次构建的实际结果。通过时，该次运行页面的 **Artifacts → KuaiTie-windows-x64** 提供便携 ZIP。解压到独立目录，运行 `KuaiTie.exe`；不需要 Rust、Node.js、管理员权限或联网。
 
-本仓库不自动发布 Release。本地只做源码编辑和轻量静态检查；Rust 编译、格式检查、Clippy、单元测试、离屏界面渲染测试及 Windows 可执行文件构建都由 GitHub Actions 托管 runner 完成。**本机未安装或调用 Rust 工具链。**
+本仓库不自动发布 Release。本地只做源码编辑和轻量静态检查；Rust 编译、格式检查、Clippy、单元测试、离屏界面渲染测试及 Windows 可执行文件构建都由 GitHub Actions 托管 runner 完成，本项目的构建流程不需要在本机安装或调用 Rust 工具链。依赖版本以 `Cargo.toml` 里的具体版本声明为准；仓库当前没有提交 `Cargo.lock`，实际解析到的依赖以该次 CI 日志为准。
 
 ## 从「备忘快贴」迁移
 
@@ -16,9 +16,9 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 2. 导入先校验再写入：检查记录 ID、标签引用、附件路径与 SHA-256，在数据库事务中提交，并做 SQLite 完整性检查。个人内容不上传，也不作为仓库测试数据。
 3. 图片附件原样写入 KuaiTie 自己的数据目录（默认 `%LOCALAPPDATA%\KuaiTie\attachments`），数据库为同目录的 `kuaitie.db`。原 JSON、原图片和原 uTools 目录始终只读。
 4. 备份中未引用的附件也保留；原插件的使用记录和删除墓碑（历史 ID）分别保存。墓碑不作为存活记录显示，也不会被重新当作正文展示。
-5. 如需从其他程序取回数据，可使用 ZIP 中 `kuaitie-cli.exe export --data <数据目录> --json <输出文件>`；SQLite 导出适合离线查询，附件不在 SQLite 内。要从 KuaiTie 自己的快照恢复，可运行 CLI 导入；桌面应用当前导入器面向原 uTools 备份。
+5. 如需从其他程序读取数据，可用 ZIP 中的 `kuaitie-cli.exe export --data <数据目录> --json <输出文件>`（只读快照，目标文件已存在时会拒绝覆盖）；SQLite 导出适合离线查询，附件不在 SQLite 内。`import` 只接受「备忘快贴」导出的 uTools 备份格式 1，KuaiTie 自己的 JSON / SQLite 导出**不能**作为导入源；需要完整恢复时直接复制数据目录（`kuaitie.db` 与 `attachments/`）。
 
-也可以指定隔离的数据目录：`KuaiTie.exe --data D:\path\to\data`。首次启动和导入前的数据库自动备份不会覆盖原备份。导入到已有资料库之前，应用会先自动导出当前资料库的 JSON；该确认框不会删除原文件。
+也可以指定隔离的数据目录：`KuaiTie.exe --data D:\path\to\data`，或设置环境变量 `KUAITE_DATA`。导入到已有资料库之前，应用会先把当前资料库导出到数据目录下的 `before-import-<时间戳>.json` 再执行替换；源备份文件始终只读，不会被修改或删除。
 
 ## 已实现的功能
 
@@ -50,7 +50,7 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 
 ## 隐私与凭据
 
-仓库仅包含代码、开放许可字体、图标和合成测试数据。真实备份、数据库、使用记录、图片及任何 Token 都不进入 Git。应用没有网络客户端或分析 SDK。字体与许可见 `assets/`。
+仓库仅包含代码、开放许可字体、图标、合成测试样例生成器，以及 `reference/` 下原插件的公开脚本（只作行为参考，不在 MIT 授权范围内，也不进入构建或发布产物）。真实备份、数据库、使用记录、图片及任何 Token 都不进入 Git。应用没有网络客户端或分析 SDK。字体与许可见 `assets/`。
 
 ## 工程结构
 
@@ -58,9 +58,9 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 crates/kuaitie-core    SQLite 存储、旧备份校验/导入、搜索、规整算法
 crates/kuaitie-app     eframe/egui 原生界面、卡片、Windows 热键/剪贴板/GDI
 crates/kuaitie-cli     无界面导入、导出、只读校验和检索
-reference/             原插件公开脚本和 manifest 的只读行为参考
-docs/                  架构、源插件提取记录、验收状态与使用说明
-scripts/               合成备份生成器
+reference/             原插件公开脚本和 manifest 的只读行为参考（不参与构建与打包）
+docs/                  使用说明与迁移边界
+scripts/               合成备份生成器（含必须被拒绝的重复正文负向样本）
 .github/workflows/     仅 runner 上的编译、测试、打包
 ```
 
