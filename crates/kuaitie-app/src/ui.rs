@@ -581,7 +581,7 @@ impl KuaiTie {
         let p=view::palette(self.dark);let mut ok=false;let mut cancel=false;
         ui.label(format!("为选中的 {} 条记录追加标签（保留原有标签）",self.batch_ids.len()));
         let filter=self.batch_tag_query.to_lowercase();let mut select:Option<String>=None;
-        egui::ComboBox::from_id_salt("batch-tag-picker").selected_text(if self.batch_form.is_empty(){"选择已有标签"}else{self.tag_label(&self.batch_form)}).width(300.0).show_ui(ui,|ui|{
+        egui::ComboBox::from_id_salt("batch-tag-picker").selected_text(if self.batch_form.is_empty(){"选择已有标签".to_string()}else{self.tag_label(&self.batch_form)}).width(300.0).show_ui(ui,|ui|{
             ui.add(TextEdit::singleline(&mut self.batch_tag_query).hint_text("筛选标签…"));
             for (t,_) in &self.tags{if filter.is_empty()||t.name.to_lowercase().contains(&filter){if ui.selectable_label(self.batch_form==t.code,&t.name).clicked(){select=Some(t.code.clone());}}}
         });
@@ -630,7 +630,7 @@ impl KuaiTie {
                 Frame::popup(ui.style()).show(ui,|ui|{ui.set_min_width(140.0);if ui.button("修改标签").clicked(){edit=true;ui.close_menu();}if ui.button("删除标签").clicked(){delete=true;ui.close_menu();}if ui.button("新建标签").clicked(){close=true;ui.close_menu();}});
             });
             if ctx.input(|i|i.pointer.secondary_clicked()||i.pointer.primary_clicked())&&!ctx.is_pointer_over_area(){close=true;}
-            if edit{self.tag_edit=Some(code);self.tag_form=self.tag_label(&code);self.menu_tag=None;self.dialog=Some(Dialog::Tag);}
+            if edit{self.tag_form=self.tag_label(&code);self.tag_edit=Some(code.clone());self.menu_tag=None;self.dialog=Some(Dialog::Tag);}
             if delete{self.delete_tag_confirm(&code);}
             if close{self.menu_tag=None;if self.dialog.is_none(){self.tag_edit=None;self.tag_form=String::new();self.dialog=Some(Dialog::Tag);}}
         }
@@ -717,7 +717,7 @@ impl eframe::App for KuaiTie{
             });
             egui::SidePanel::right("kuaite-actions").exact_width(70.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8,16))).show_inside(ui,|ui|self.right_rail(ctx,ui));
             egui::TopBottomPanel::bottom("kuaite-status").frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14,5))).show_inside(ui,|ui|{
-                ui.horizontal(|ui|{let context=match self.mode{Mode::All=>"全部".to_string(),Mode::Untagged=>"无标签".to_string(),Mode::Tag=>format!("标签 · {}",self.tag_label(&self.tag_code))};ui.label(RichText::new(context).size(11.5).color(p.muted));ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.label(RichText::new(if self.query.is_empty(){"Enter 粘贴 · Ctrl+C 仅复制 · Ctrl+E 编辑 · Ctrl+N 新增"}else{&format!("匹配 {} 条 · Esc 清除搜索",self.results.len())}).size(11.0).color(p.muted));});});
+                ui.horizontal(|ui|{let context=match self.mode{Mode::All=>"全部".to_string(),Mode::Untagged=>"无标签".to_string(),Mode::Tag=>format!("标签 · {}",self.tag_label(&self.tag_code))};ui.label(RichText::new(context).size(11.5).color(p.muted));ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.label(RichText::new(if self.query.is_empty(){"Enter 粘贴 · Ctrl+C 仅复制 · Ctrl+E 编辑 · Ctrl+N 新增".to_string()}else{format!("匹配 {} 条 · Esc 清除搜索",self.results.len())}).size(11.0).color(p.muted));});});
             });
             egui::CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8,8))).show_inside(ui,|ui|{
                 if let Some(err)=&self.startup_error{view::status_banner(ui,"无法打开本地资料库",&format!("{err}。原始文件没有被修改。请检查目录权限或使用其他数据目录。"),p);}

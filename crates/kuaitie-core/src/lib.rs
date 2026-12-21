@@ -689,11 +689,11 @@ mod tests {
         let a=e.add_tag("Rust 语言").unwrap(); let b=e.add_tag("数据库").unwrap();
         let i=e.add_text("fn main() {}\r\n","例子", &[a.code.clone()], "rust").unwrap();
         assert!(e.add_text(" fn main() {} ","", &[],"").is_err());
-        let found=e.query("MAIN","",&100).unwrap();assert_eq!(found.len(),1);
-        assert!(e.query("fn zzz","",&100).unwrap().is_empty());
-        assert!(e.query("main rust","",&100).unwrap().is_empty());
-        assert_eq!(e.query("main 例子","",&100).unwrap().len(),1);
-        assert_eq!(e.query("","empty",&100).unwrap().len(),0);
+        let found=e.query("MAIN","",100).unwrap();assert_eq!(found.len(),1);
+        assert!(e.query("fn zzz","",100).unwrap().is_empty());
+        assert!(e.query("main rust","",100).unwrap().is_empty());
+        assert_eq!(e.query("main 例子","",100).unwrap().len(),1);
+        assert_eq!(e.query("","empty",100).unwrap().len(),0);
         e.set_pins(&a.code,&[i.id.clone()]).unwrap(); assert_eq!(e.pin_ids(&a.code).unwrap(),vec![i.id.clone()]);
         let renamed=e.rename_tag(&a.code,"新名字").unwrap(); assert_eq!(e.pin_ids(&renamed.code).unwrap(),vec![i.id.clone()]);
         assert_eq!(e.record_use(&i.id).unwrap()>0,true);
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(snap.items.len(),2);assert_eq!(snap.items[0].tags,vec!["tag-a","tag-b"]);assert_eq!(snap.items[1].image_digest,d1);assert_eq!(snap.attachments.len(),2);assert_eq!(snap.deleted_items.len(),2);assert_eq!(snap.usage[0].count,7);
         let mut e=Engine::open(&dir.join("db/kuaitie.db")).unwrap();let report=e.import_file(&file).unwrap();
         assert_eq!(report.counts.items,2);assert_eq!(report.counts.text,1);assert_eq!(report.counts.images,1);assert_eq!(report.counts.tag_links,3);assert_eq!(report.counts.attachments,2);assert_eq!(report.counts.referenced_attachments,1);assert_eq!(report.counts.deleted_items,2);assert_eq!(report.counts.usage,1);
-        assert_eq!(e.attachment_bytes(&d1).unwrap(),png1);assert_eq!(e.attachment_bytes(&d2).unwrap(),png2);assert_eq!(e.query("second note","",&10).unwrap().len(),1);assert_eq!(e.query("SECOND note","tag-a",&10).unwrap().len(),1);assert_eq!(e.query("second","tag-b",&10).unwrap().len(),0);
+        assert_eq!(e.attachment_bytes(&d1).unwrap(),png1);assert_eq!(e.attachment_bytes(&d2).unwrap(),png2);assert_eq!(e.query("second note","",10).unwrap().len(),1);assert_eq!(e.query("SECOND note","tag-a",10).unwrap().len(),1);assert_eq!(e.query("second","tag-b",10).unwrap().len(),0);
         assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().use_count,7);assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().remark,"note");
         e.integrity_check().unwrap();
         // Corrupt a source attachment after import; application copy stays intact.

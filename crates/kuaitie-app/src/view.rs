@@ -170,7 +170,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::
             };
             let desired=Vec2::new(avail,height);
             let sense=if state.batch {Sense::click()}else{Sense::click_and_drag()};
-            let (rect,_card_response)=ui.allocate_exact_size(desired,sense);
+            let (rect,card_response)=ui.allocate_exact_size(desired,sense);
             let painter=ui.painter_at(rect);
             if item.kind=="image"{
                 if let Some(tex)=textures.get(&item.image_digest){
@@ -211,7 +211,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::
                 painter.rect_stroke(badge,CornerRadius::same(4),Stroke::new(1.0_f32,AMBER),egui::StrokeKind::Inside);
                 painter.text(badge.center(),Align2::CENTER_CENTER,"置顶",font(11.0),AMBER);
             }
-            response
+            card_response
         });
         let inner=result.inner;
         response.clicked|=inner.clicked();

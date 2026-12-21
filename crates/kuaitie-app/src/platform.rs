@@ -7,12 +7,12 @@ use anyhow::{anyhow, bail, Result};
 #[cfg(feature = "desktop")]
 use std::sync::Mutex;
 
-#[cfg(all(feature = "desktop", not(test)))]
+#[cfg(feature = "desktop")]
 pub enum ClipboardData { Text(String), Image { width: usize, height: usize, rgba: Vec<u8> } }
 
 /// Clipboard access can briefly fail while another process owns it. Only the
 /// open/retry boundary is retried; clipboard contents are never logged.
-#[cfg(all(feature = "desktop", not(test)))]
+#[cfg(feature = "desktop")]
 pub fn set_clipboard(data: ClipboardData) -> Result<()> {
     let mut last = None;
     for attempt in 0..6 {
@@ -42,14 +42,14 @@ pub fn paste_foreground() {
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
 }
 
-#[cfg(all(feature = "desktop", not(test)))]
+#[cfg(feature = "desktop")]
 pub struct Hotkey {
     manager: Mutex<Option<global_hotkey::GlobalHotKeyManager>>,
     pub current: Option<global_hotkey::hotkey::HotKey>,
     pub id: Option<u32>,
 }
 
-#[cfg(all(feature = "desktop", not(test)))]
+#[cfg(feature = "desktop")]
 impl Hotkey {
     pub fn new() -> Self { Self { manager: Mutex::new(None), current: None, id: None } }
     pub fn register(&mut self, label: &str) -> Result<()> {
@@ -73,7 +73,7 @@ impl Hotkey {
         self.current=Some(hk); self.id=Some(hk.id()); Ok(())
     }
 }
-#[cfg(all(feature = "desktop", not(test)))]
+#[cfg(feature = "desktop")]
 impl Drop for Hotkey { fn drop(&mut self) { if let Ok(mut guard)=self.manager.lock() { if let (Some(mgr),Some(hk))=(guard.as_ref(),self.current) {let _=mgr.unregister(hk);} } } }
 
 /// Screen capture stays in memory until the editor confirms Save. No files
