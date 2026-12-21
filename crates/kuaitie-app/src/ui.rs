@@ -2596,16 +2596,13 @@ impl eframe::App for KuaiTie {
         self.load_textures(ctx);
         self.keyboard(ctx);
         let p = view::palette(self.dark);
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
-            .show(ctx, |ui| {
                 egui::TopBottomPanel::top("kuaite-topbar")
                     .frame(
                         Frame::new()
                             .fill(p.bg)
                             .inner_margin(Margin::symmetric(14, 10)),
                     )
-                    .show_inside(ui, |ui| self.toolbar(ctx, ui));
+                    .show(ctx, |ui| self.toolbar(ctx, ui));
                 egui::SidePanel::left("kuaite-sidebar")
                     .resizable(true)
                     .default_width(182.0)
@@ -2615,7 +2612,7 @@ impl eframe::App for KuaiTie {
                             .fill(p.bg)
                             .inner_margin(Margin::symmetric(10, 8)),
                     )
-                    .show_inside(ui, |ui| {
+                    .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("快贴").size(18.0).strong());
                             ui.label(RichText::new("KuaiTie").size(12.0).color(p.accent));
@@ -2720,14 +2717,14 @@ impl eframe::App for KuaiTie {
                             .fill(p.bg)
                             .inner_margin(Margin::symmetric(8, 16)),
                     )
-                    .show_inside(ui, |ui| self.right_rail(ctx, ui));
+                    .show(ctx, |ui| self.right_rail(ctx, ui));
                 egui::TopBottomPanel::bottom("kuaite-status")
                     .frame(
                         Frame::new()
                             .fill(p.bg)
                             .inner_margin(Margin::symmetric(14, 5)),
                     )
-                    .show_inside(ui, |ui| {
+                    .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             let context = match self.mode {
                                 Mode::All => "全部".to_string(),
@@ -2755,7 +2752,7 @@ impl eframe::App for KuaiTie {
                             .fill(p.bg)
                             .inner_margin(Margin::symmetric(8, 8)),
                     )
-                    .show_inside(ui, |ui| {
+                    .show(ctx, |ui| {
                         if let Some(err) = &self.startup_error {
                             view::status_banner(
                                 ui,
@@ -2771,7 +2768,6 @@ impl eframe::App for KuaiTie {
                             self.main_view(ctx, ui);
                         }
                     });
-            });
         self.tag_menus(ctx);
         self.dialogs(ctx);
         self.overlays(ctx);
