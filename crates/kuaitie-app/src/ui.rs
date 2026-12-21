@@ -2611,9 +2611,17 @@ impl eframe::App for KuaiTie {
         // path works independently of the real layout.
         if std::env::var_os("KUAITE_MIN_UI").is_some() {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("MIN UI OK");
-                ui.label(format!("items={} tags={}", self.items.len(), self.tags.len()));
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(220, 30, 30));
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "MIN UI OK",
+                    egui::FontId::proportional(48.0),
+                    egui::Color32::WHITE,
+                );
             });
+            ctx.request_repaint();
             return;
         }
         self.load_scroll_cleared(ctx);
