@@ -34,14 +34,12 @@ enum ViewMode { Normal, Trash, Import }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dialog { Note, Batch, Tag, DeleteItems, DeleteTag, Import }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Choice { None, Delete, Rename }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastKind { Info, Success, Warning, Error }
 struct Toast { text: String, kind: ToastKind, until: Instant }
 struct NoteForm {
     id: Option<String>, content: String, remark: String, selected_tags: Vec<String>,
     tag_query: String, lang_query: String, code_lang: String, lang_menu: bool,
-    image: Option<ImageDraft>, original_image: bool, focus_pending: bool, dirty: bool,
+    image: Option<ImageDraft>, original_image: bool, focus_pending: bool,
 }
 struct ImageDraft { rgba: Vec<u8>, width: usize, height: usize, png: Vec<u8>, mime: &'static str }
 impl ImageDraft {
@@ -72,7 +70,7 @@ pub struct KuaiTie {
     mode: Mode, tag_code: String, query: String, selected: usize, page: usize,
     batch: bool, batch_ids: HashSet<String>, view: ViewMode, loading: bool, busy: bool,
     dark: bool, preferred_theme: Option<bool>, palette: Palette,
-    dialog: Option<Dialog>, choice: Option<Choice>, form: Option<NoteForm>, form_key: u64,
+    dialog: Option<Dialog>, form: Option<NoteForm>, form_key: u64,
     tag_form: String, tag_edit: Option<String>, batch_form: String, batch_tag_query: String, delete_ids: Vec<String>,
     menu_note: Option<(String,egui::Pos2)>, menu_tag: Option<(String,egui::Pos2)>,
     toast: Option<Toast>, textures: HashMap<String,egui::TextureHandle>, code_cache: HashMap<String,std::sync::Arc<egui::Galley>>,
@@ -104,7 +102,7 @@ impl KuaiTie {
         if let Some(e)=engine.as_ref(){if let Err(err)=e.integrity_check(){startup_error=Some(format!("数据库校验失败：{err:#}"));engine=None;}}
         let mut app=Self{
             engine,data_root:root,db_path,startup_error,items:Vec::new(),tags:Vec::new(),pins:HashMap::new(),results:Vec::new(),mode:Mode::All,tag_code:String::new(),query:String::new(),selected:0,page:1,batch:false,batch_ids:HashSet::new(),view:ViewMode::Normal,loading:false,busy:false,dark:preferred.unwrap_or(false),preferred_theme:preferred,palette:view::palette(preferred.unwrap_or(false)),
-            dialog:None,choice:None,form:None,form_key:0,tag_form:String::new(),tag_edit:None,batch_form:String::new(),batch_tag_query:String::new(),delete_ids:Vec::new(),menu_note:None,menu_tag:None,toast:None,textures:HashMap::new(),code_cache:HashMap::new(),hotkey:crate::platform::Hotkey::new(),hotkey_input:settings.hotkey.clone(),hotkey_saved:true,focus_search:true,focus_tag:false,scroll_to_selected:false,scroll_reset:true,last_theme:preferred,show_help:false,about_open:false,import_path:String::new(),import_report:None,settings,storage_warning:None,
+            dialog:None,form:None,form_key:0,tag_form:String::new(),tag_edit:None,batch_form:String::new(),batch_tag_query:String::new(),delete_ids:Vec::new(),menu_note:None,menu_tag:None,toast:None,textures:HashMap::new(),code_cache:HashMap::new(),hotkey:crate::platform::Hotkey::new(),hotkey_input:settings.hotkey.clone(),hotkey_saved:true,focus_search:true,scroll_to_selected:false,scroll_reset:true,last_theme:preferred,show_help:false,about_open:false,import_path:String::new(),import_report:None,settings,storage_warning:None,
         };
         if let Err(e)=app.hotkey.register(&app.hotkey_input){app.toast(ToastKind::Warning,format!("{e}；仍可使用窗口内快捷键"));}
         app.refresh(); Ok(app)
@@ -133,8 +131,7 @@ impl KuaiTie {
     fn pinned_ids(&self)->Vec<String>{self.pins.get(self.active_tag()).cloned().unwrap_or_default()}
     fn tag_label(&self,code:&str)->String{self.tags.iter().find(|(t,_)|t.code==code).map(|(t,_)|t.name.clone()).unwrap_or_else(||code.into())}
     fn tag_count(&self,code:&str)->i64{self.tags.iter().find(|(t,_)|t.code==code).map_or(0,|(_,n)|*n)}
-    fn set_mode(&mut self,mode:Mode,tag:String){self.mode=mode;self.tag_code=tag;self.batch=false;self.batch_ids.clear();self.menu_note=None;self.menu_tag=None;self.selected=0;self.page=1;self.apply_filter();self.scroll_to_selected=false;self.reset_scroll();}
-    fn reset_scroll(&mut self,_ctx:&egui::Context){self.scroll_reset=true;}
+    fn set_mode(&mut self,mode:Mode,tag:String){self.mode=mode;self.tag_code=tag;self.batch=false;self.batch_ids.clear();self.menu_note=None;self.menu_tag=None;self.selected=0;self.page=1;self.apply_filter();self.scroll_to_selected=false;self.scroll_reset=true;}
     fn load_scroll_cleared(&mut self,ctx:&egui::Context){if self.scroll_reset{let mut st=ScrollArea::vertical().id_salt(MAIN_SCROLL).show(ctx,|_|{}).state;st.offset.y=0.0;ctx.data_mut(|d|d.insert_persistent::<egui::scroll_area::State>(egui::Id::new(MAIN_SCROLL),st));self.scroll_reset=false;}}
 
     fn set_query(&mut self,q:String){self.query=q;self.selected=0;self.page=1;self.batch=false;self.batch_ids.clear();self.apply_filter();}
@@ -168,14 +165,14 @@ impl KuaiTie {
             self.toast(ToastKind::Success,if copy_line.is_some(){"该行文本已复制"}else if paste{"已复制并发送 Ctrl+V"}else{"已复制"});
         },Err(e)=>self.error("复制失败",e)}
     }
-    fn open_new(&mut self){self.dialog=Some(Dialog::Note);self.form_key+=1;self.form=Some(NoteForm{id:None,content:String::new(),remark:String::new(),selected_tags:if self.mode==Mode::Tag&&!self.tag_code.is_empty(){vec![self.tag_code.clone()]}else{Vec::new()},tag_query:String::new(),lang_query:String::new(),code_lang:String::new(),lang_menu:false,image:None,original_image:false,focus_pending:true,dirty:false});self.choice=None;}
+    fn open_new(&mut self){self.dialog=Some(Dialog::Note);self.form_key+=1;self.form=Some(NoteForm{id:None,content:String::new(),remark:String::new(),selected_tags:if self.mode==Mode::Tag&&!self.tag_code.is_empty(){vec![self.tag_code.clone()]}else{Vec::new()},tag_query:String::new(),lang_query:String::new(),code_lang:String::new(),lang_menu:false,image:None,original_image:false ,focus_pending:true});}
     fn open_edit(&mut self,id:&str){
         let Some(item)=self.items.iter().find(|i|i.id==id).cloned() else{return;};
         let image=if item.kind=="image"{
             self.engine.as_ref().and_then(|e|e.attachment_bytes(&item.image_digest).ok()).and_then(|b|ImageDraft::from_encoded(&b,if item.image_mime=="image/png"{"image/png"}else{"image/jpeg"}).ok())
         }else{None};
-        self.form_key+=1;self.dialog=Some(Dialog::Note);self.choice=None;self.menu_note=None;
-        self.form=Some(NoteForm{id:Some(item.id),content:item.content,remark:item.remark,selected_tags:item.tags,code_lang:item.code_lang,tag_query:String::new(),lang_query:String::new(),lang_menu:false,image,original_image:item.kind=="image",focus_pending:true,dirty:false});
+        self.form_key+=1;self.dialog=Some(Dialog::Note);self.menu_note=None;
+        self.form=Some(NoteForm{id:Some(item.id),content:item.content,remark:item.remark,selected_tags:item.tags,code_lang:item.code_lang,tag_query:String::new(),lang_query:String::new(),lang_menu:false,image,original_image:item.kind=="image" ,focus_pending:true});
     }
     fn save_form(&mut self,ctx:&egui::Context){
         let Some(e)=self.engine.as_ref() else{return;};
@@ -194,13 +191,13 @@ impl KuaiTie {
             Ok(None)
         }else if let Some(id)=&form.id {e.update_item(id,&form.content,&form.remark,&form.selected_tags,&form.code_lang)?;Ok(Some(id.clone()))}
         else {Ok(Some(e.add_text(&form.content,&form.remark,&form.selected_tags,&form.code_lang)?.id))};
-        match result {Ok(id)=>{self.dialog=None;self.form=None;self.choice=None;self.refresh();if let Some(id)=id{if let Some(i)=self.results.iter().position(|x|x.id==id){self.selected=i;}}self.toast(ToastKind::Success,"记录已保存");ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));},Err(e)=>self.error("保存失败",e)}
+        match result {Ok(id)=>{self.dialog=None;self.form=None;self.refresh();if let Some(id)=id{if let Some(i)=self.results.iter().position(|x|x.id==id){self.selected=i;}}self.toast(ToastKind::Success,"记录已保存");ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));},Err(e)=>self.error("保存失败",e)}
     }
     fn delete_confirm(&mut self,ids:Vec<String>){if ids.is_empty(){self.toast(ToastKind::Warning,"还未选中记录");return;}self.delete_ids=ids;self.dialog=Some(Dialog::DeleteItems);}
     fn delete_selected(&mut self){let Some(e)=self.engine.as_ref() else{return;};let ids=std::mem::take(&mut self.delete_ids);match e.delete_items(&ids){Ok(_)=>{self.dialog=None;self.batch=false;self.batch_ids.clear();self.menu_note=None;self.refresh();self.toast(ToastKind::Success,"已删除所选记录");},Err(err)=>self.error("删除失败",err)}}
-    fn delete_tag_confirm(&mut self,code:&str){self.tag_edit=Some(code.to_string());self.dialog=Some(Dialog::DeleteTag);self.choice=None;self.menu_tag=None;}
+    fn delete_tag_confirm(&mut self,code:&str){self.tag_edit=Some(code.to_string());self.dialog=Some(Dialog::DeleteTag);self.menu_tag=None;}
     fn delete_tag_submit(&mut self){let Some(code)=self.tag_edit.take() else{return;};let Some(e)=self.engine.as_ref() else{return;};match e.delete_tag(&code){Ok(())=>{self.dialog=None;if self.tag_code==code{self.mode=Mode::All;self.tag_code.clear();}self.refresh();self.toast(ToastKind::Success,"已删除标签及其引用");},Err(err)=>self.error("删除标签出错",err)}}
-    fn save_tag(&mut self){let Some(e)=self.engine.as_ref() else{return;};let r=if let Some(old)=self.tag_edit.clone(){e.rename_tag(&old,&self.tag_form)}else{e.add_tag(&self.tag_form)};match r{Ok(t)=>{if self.tag_code!=t.code&&self.tag_edit.as_ref()==Some(&self.tag_code){self.tag_code=t.code.clone();}self.tag_edit=None;self.dialog=None;self.choice=None;self.refresh();self.toast(ToastKind::Success,"标签已保存");},Err(err)=>{self.toast(ToastKind::Error,format!("{err}"));}}
+    fn save_tag(&mut self){let Some(e)=self.engine.as_ref() else{return;};let r=if let Some(old)=self.tag_edit.clone(){e.rename_tag(&old,&self.tag_form)}else{e.add_tag(&self.tag_form)};match r{Ok(t)=>{if self.tag_code!=t.code&&self.tag_edit.as_ref()==Some(&self.tag_code){self.tag_code=t.code.clone();}self.tag_edit=None;self.dialog=None;self.refresh();self.toast(ToastKind::Success,"标签已保存");},Err(err)=>{self.toast(ToastKind::Error,format!("{err}"));}}
     }
     fn do_batch(&mut self){let Some(e)=self.engine.as_ref() else{return;};let mut ids:Vec<String>=self.batch_ids.iter().cloned().collect();ids.sort();let selected=self.batch_form.trim();if selected.is_empty(){self.toast(ToastKind::Warning,"请选择要追加的标签");return;}match e.batch_add_tags(&ids,&[selected.to_string()]){Ok(_)=>{self.dialog=None;self.batch=false;self.batch_ids.clear();self.batch_form.clear();self.refresh();self.toast(ToastKind::Success,"已为所选记录追加标签");},Err(err)=>self.error("批量编辑失败",err)}}
     fn pin(&mut self,id:&str){let Some(e)=self.engine.as_ref() else{return;};if self.active_tag().is_empty()||self.mode==Mode::Untagged{return;}let mut ids=self.pinned_ids();if let Some(pos)=ids.iter().position(|x|x==id){ids.remove(pos);}ids.insert(0,id.to_string());if let Err(err)=e.set_pins(self.active_tag(),&ids){self.error("置顶失败",err);}self.menu_note=None;self.refresh();}
@@ -209,14 +206,14 @@ impl KuaiTie {
     fn choose_file(&mut self,ctx:&egui::Context){
         let Some(form)=self.form.as_mut() else{return;};
         let picked=rfd::FileDialog::new().add_filter("图片", &["png","jpg","jpeg"]).set_title("选择图片").pick_file();
-        if let Some(path)=picked{match ImageDraft::from_file(&path){Ok(d)=>{if !form.content.is_empty(){let c=std::mem::take(&mut form.content);form.remark=format!("{} {}",form.remark,c.replace("\r\n"," ").replace('\n'," ").trim()).trim().to_string();form.dirty=true;}form.image=Some(d);},Err(e)=>self.error("读取图片失败",e)}}
+        if let Some(path)=picked{match ImageDraft::from_file(&path){Ok(d)=>{if !form.content.is_empty(){let c=std::mem::take(&mut form.content);form.remark=format!("{} {}",form.remark,c.replace("\r\n"," ").replace('\n'," ").trim()).trim().to_string();}form.image=Some(d);},Err(e)=>self.error("读取图片失败",e)}}
         ctx.request_repaint();
     }
     fn capture(&mut self,ctx:&egui::Context){
         #[cfg(windows)]
         match crate::platform::capture_screen(){Ok((w,h,png,mime))=>{
             let decoded=image::load_from_memory(&png).ok().map(|i|i.to_rgba8());
-            if let (Some(form),Some(rgba))=(self.form.as_mut(),decoded){let (iw,ih)=rgba.dimensions();if !form.content.is_empty(){let c=std::mem::take(&mut form.content);form.remark=format!("{} {}",form.remark,c.replace("\r\n"," ").replace('\n'," ").trim()).trim().to_string();}form.image=Some(ImageDraft::new(rgba.into_raw(),w,h,png,mime));form.dirty=true;ctx.request_repaint();}
+            if let (Some(form),Some(rgba))=(self.form.as_mut(),decoded){let (iw,ih)=rgba.dimensions();if !form.content.is_empty(){let c=std::mem::take(&mut form.content);form.remark=format!("{} {}",form.remark,c.replace("\r\n"," ").replace('\n'," ").trim()).trim().to_string();}form.image=Some(ImageDraft::new(rgba.into_raw(),w,h,png,mime));ctx.request_repaint();}
         },Err(e)=>self.error("屏幕截图失败",e)}
         #[cfg(not(windows))]
         {let _=(ctx,"屏幕截图仅支持 Windows");}
@@ -366,7 +363,6 @@ impl KuaiTie {
         let ids:Vec<String>=self.results.iter().take(shown as usize).map(|i|i.id.clone()).collect();
         let mut clicked=None;let mut double=None;let mut open_img=None;let mut toggled=None;
         let pinned=self.pinned_ids();let batch=self.batch;let selected=self.selected;
-        let selected_id=ids.get(selected).cloned();
         let right_now=ui.input(|i|i.pointer.secondary_clicked());
         let pointer=ui.input(|i|i.pointer.interact_pos());
         let mut secondary_idx=None;
@@ -398,12 +394,10 @@ impl KuaiTie {
         self.scroll_reset=false;
         if self.scroll_to_selected { let y=selected as f32*(row+10.0); let view=output.inner_rect; let offset=if y<view.top(){y-view.top()}else if y+row>view.bottom(){y+row-view.bottom()}else{0.0}; if offset!=0.0 { let mut st=output.state.clone(); st.offset.y=(st.offset.y+offset).max(0.0); ctx.data_mut(|d|d.insert_persistent::<egui::scroll_area::State>(egui::Id::new(MAIN_SCROLL),st)); } self.scroll_to_selected=false; }
         if let Some(idx)=secondary_idx { self.selected=idx; if let Some(id)=ids.get(idx){ self.menu_note=Some((id.clone(),pointer.unwrap_or(egui::pos2(120.0,120.0)))); } }
-        let _=selected_id;
         if let Some(idx)=clicked{self.selected=idx;self.scroll_to_selected=false;}
         if let Some(idx)=double{if let Some(item)=self.results.get(idx).cloned(){self.selected=idx;self.copy(ctx,&item,None,true);}}
         if self.batch { if let Some(id)=toggled { if !self.batch_ids.remove(&id){self.batch_ids.insert(id);} } }
         if let Some(item)=open_img{if let Some(e)=self.engine.as_ref(){if let Ok(bytes)=e.attachment_bytes(&item.image_digest){let ext=if item.image_mime=="image/png"{"png"}else{"jpg"};let target=self.data_root.join("preview").join(format!("{}.{ext}",item.image_digest));if std::fs::create_dir_all(target.parent().unwrap()).is_ok()&&std::fs::write(&target,&bytes).is_ok(){let _=std::process::Command::new("explorer.exe").arg(&target).spawn();}}}}
-        if shown<self.results.len() as f32&&ui.available_height()>0.0&&shown==0.0{}
         // Cards are virtualized; the footer shows the count and supports paging.
         ui.horizontal(|ui|{
             ui.label(RichText::new(format!("{} / {} 条",shown as usize,self.results.len())).size(12.0).color(p.muted));
@@ -492,7 +486,7 @@ impl KuaiTie {
         let filter=form.tag_query.to_lowercase();
         let candidates:Vec<&Tag>=options.iter().filter(|t|!form.selected_tags.contains(&t.code)&&(filter.is_empty()||t.name.to_lowercase().contains(&filter))).take(8).collect();
         let tag_resp=ui.add(TextEdit::singleline(&mut form.tag_query).id_salt(("edit-tags",form_key)).hint_text("筛选或输入新标签，Enter 添加").margin(Margin::symmetric(9,6)));
-        if tag_resp.changed(){form.dirty=true;}
+        if tag_resp.changed(){}
         if tag_resp.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)){
             let new=form.tag_query.trim().to_string();
             if !new.is_empty()&&!form.selected_tags.iter().any(|c|self.tag_label(c)==new){
@@ -518,13 +512,13 @@ impl KuaiTie {
             let h=(ctx.screen_rect().height()-300.0).clamp(150.0,330.0);
             let out=TextEdit::multiline(&mut form.content).id(content_id).hint_text("内容").lock_focus(true).desired_width(f32::INFINITY).desired_rows(8).min_size(Vec2::new(0.0,h)).margin(Margin::symmetric(12,10)).show(ui);
             if form.focus_pending{out.response.request_focus();form.focus_pending=false;}
-            if out.response.changed(){form.dirty=true;}
+            if out.response.changed(){}
             // Preserve the original single-Ctrl+S save key even while typing.
             if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(Key::S)){save=true;}
             if out.response.has_focus()&&ctx.input(|i|i.key_pressed(Key::Tab)&&!i.modifiers.ctrl&&!i.modifiers.alt){
                 if let Some(range)=out.cursor_range{
                     let chars:Vec<char>=form.content.chars().collect();let a=range.primary.index.min(chars.len());let b=range.secondary.index.min(chars.len());let (lo,hi)=if a<=b{(a,b)}else{(b,a)};
-                    let mut next=String::with_capacity(form.content.len()+1);next.extend(&chars[..lo]);next.push('\t');next.extend(&chars[hi..]);form.content=next;form.dirty=true;
+                    let mut next=String::with_capacity(form.content.len()+1);next.extend(&chars[..lo]);next.push('\t');next.extend(&chars[hi..]);form.content=next;
                     let cursor=egui::text::CCursor::new(lo+1);let mut state=out.state.clone();state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::one(cursor)));state.store(ctx,out.response.id);out.response.request_focus();
                 }
                 ctx.input_mut(|i|{i.consume_key(egui::Modifiers::NONE,Key::Tab);});
@@ -539,15 +533,15 @@ impl KuaiTie {
                 if form.lang_menu{
                     egui::Window::new("代码语言选择").collapsible(false).resizable(false).max_height(340.0).show(ctx,|ui|{
                         ScrollArea::vertical().max_height(260.0).show(ui,|ui|{
-                            if ui.selectable_label(form.code_lang.is_empty(),"无 / 纯文本").clicked(){form.code_lang.clear();form.lang_menu=false;form.dirty=true;}
-                            for (key,name) in languages{if ui.selectable_label(form.code_lang==*key,*name).clicked(){form.code_lang=key.to_string();form.lang_menu=false;form.dirty=true;}}
+                            if ui.selectable_label(form.code_lang.is_empty(),"无 / 纯文本").clicked(){form.code_lang.clear();form.lang_menu=false;}
+                            for (key,name) in languages{if ui.selectable_label(form.code_lang==*key,*name).clicked(){form.code_lang=key.to_string();form.lang_menu=false;}}
                         });
                     });
                 }
             });
         }
         let remark_id=egui::Id::new(("kuaite-edit-remark",form_key));
-        if ui.add(TextEdit::singleline(&mut form.remark).id(remark_id).hint_text("备注（可选）").margin(Margin::symmetric(9,6))).changed(){form.dirty=true;}
+        if ui.add(TextEdit::singleline(&mut form.remark).id(remark_id).hint_text("备注（可选）").margin(Margin::symmetric(9,6))).changed(){}
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
             let can_save=!form.content.is_empty()||form.image.is_some();
@@ -555,10 +549,10 @@ impl KuaiTie {
             if ui.button("取消").clicked(){cancel=true;}
         });
         if let Some(code)=remove_tag{form.selected_tags.retain(|c|c!=&code);}
-        if remove_image{form.image=None;form.original_image=false;form.dirty=true;form.focus_pending=true;}
+        if remove_image{form.image=None;form.original_image=false;form.focus_pending=true;}
         if pick_file{self.choose_file(ctx);}
         if capture{self.capture(ctx);}
-        if cancel&&self.dialog==Some(Dialog::Note){self.dialog=None;self.form=None;self.choice=None;ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));}
+        if cancel&&self.dialog==Some(Dialog::Note){self.dialog=None;self.form=None;ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));}
         if save{self.save_form(ctx);}
     }
     fn tag_dialog(&mut self,ctx:&egui::Context,ui:&mut Ui){
@@ -569,7 +563,7 @@ impl KuaiTie {
         if resp.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)){ok=true;}
         ui.horizontal(|ui|{if ui.add(egui::Button::new(RichText::new("保存").color(p.on_accent)).fill(p.accent)).clicked(){ok=true;}if ui.button("取消").clicked(){cancel=true;}});
         if ok{self.save_tag();}
-        if cancel{self.dialog=None;self.choice=None;self.tag_edit=None;}
+        if cancel{self.dialog=None;self.tag_edit=None;}
     }
     fn batch_dialog(&mut self,ctx:&egui::Context,ui:&mut Ui){
         let p=self.p();let mut ok=false;let mut cancel=false;
@@ -586,7 +580,7 @@ impl KuaiTie {
     fn dialogs(&mut self,ctx:&egui::Context){
         let Some(kind)=self.dialog else{return;};
         let p=self.p();
-        if ctx.input(|i|i.key_pressed(Key::Escape))&&kind!=Dialog::Note&&kind!=Dialog::Import{self.dialog=None;self.choice=None;return;}
+        if ctx.input(|i|i.key_pressed(Key::Escape))&&kind!=Dialog::Note&&kind!=Dialog::Import{self.dialog=None;return;}
         match kind{
             Dialog::Note=>{
                 let title=if self.form.as_ref().is_some_and(|f|f.id.is_some()){"编辑记录"}else{"新增记录"};
@@ -698,7 +692,7 @@ impl eframe::App for KuaiTie{
                 self.sidebar(ui);
                 ui.with_layout(Layout::bottom_up(Align::Left),|ui|{
                     ui.label(RichText::new(format!("{} 条 · {} 个标签",self.items.len(),self.tags.len())).size(11.0).color(p.muted)).on_hover_text("本地 SQLite 存储 · 独立于 uTools");
-                    if ui.add(egui::Button::new(RichText::new("本地资料库  ›").size(11.5).color(p.muted)).frame(false)).on_hover_text("数据完整性检查与回收信息").clicked(){self.view=if self.view==ViewMode::Trash{ViewMode::Normal}else{ViewMode::Trash};self.reset_scroll(ctx);}
+                    if ui.add(egui::Button::new(RichText::new("本地资料库  ›").size(11.5).color(p.muted)).frame(false)).on_hover_text("数据完整性检查与回收信息").clicked(){self.view=if self.view==ViewMode::Trash{ViewMode::Normal}else{ViewMode::Trash};self.scroll_reset=true;}
                     ui.add_space(2.0);
                     if ui.add(egui::Button::new(RichText::new(format!("{}  {}",if self.settings.auto_paste{"粘贴模式"}else{"仅复制模式"},if self.hotkey_saved{"●"}else{"!"})).size(11.5).color(p.muted)).frame(false)).on_hover_text("点击打开粘贴与全局热键设置").clicked(){self.show_help=true;}
                 });
