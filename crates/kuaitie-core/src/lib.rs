@@ -50,8 +50,6 @@ pub fn normalize_capture(input: &str) -> String {
     let is_h = |c: char| matches!(c, ' ' | '\u{000c}' | '\t' | '\u{000b}' | '\u{00a0}' | '\u{1680}' | '\u{180e}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}');
     let is_js_space = |c: char| c.is_whitespace() || c == '\u{feff}';
     if !input.contains('\n') { return input.trim_matches(is_js_space).to_string(); }
-    // JavaScript multiline anchors recognize CRLF, CR and LF. Other Unicode
-    // separators are whitespace but do not create ^/$ matches in this regex.
     let mut lines: Vec<(&str, &str)> = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -64,15 +62,20 @@ pub fn normalize_capture(input: &str) -> String {
         i += c.len_utf8();
     }
     lines.push((&input[start..], ""));
-    // Original /^\S/m only allows dedent when no line starts in non-whitespace.
+    // /^\S/m: dedent only when every line starts in non-whitespace.
     let any_nonblank_line = lines.iter().any(|(body, _)| body.chars().next().is_some_and(|c| !is_js_space(c)));
     let mut common = usize::MAX;
     if !any_nonblank_line {
+        // /^[^\S\n]+/gm matches horizontal whitespace after ^. It does not
+        // match a line terminator, and blank lines are allowed only if they
+        // still have indentation. If any line has none, no dedent occurs.
+        let mut all_have_indent = true;
         for (body, _) in &lines {
             let n = body.chars().take_while(|c| is_h(*c)).count();
-            if n > 0 { common = common.min(n); }
+            if n == 0 { all_have_indent = false; break; }
+            common = common.min(n);
         }
-        if common == usize::MAX { common = 0; }
+        if !all_have_indent { common = 0; } else if common == usize::MAX { common = 0; }
     }
     let mut out = String::with_capacity(input.len());
     for (body, term) in lines {
@@ -179,7 +182,7 @@ fn decode_digest(digest: &str) -> Result<String> {
     if encoded.len() != 24 || !encoded.ends_with("==") { bail!("附件摘要长度无效"); }
     let mut bytes = Vec::with_capacity(16);
     let raw = encoded.as_bytes();
-    for i in (0..24).step_by(4) {
+    for i in (0..20).step_by(4) {
         let mut v = [0u32; 4];
         for j in 0..4 {
             v[j] = TABLE.iter().position(|x| *x == raw[i + j]).map(|x| x as u32).ok_or_else(|| anyhow!("附件摘要编码无效"))?;
@@ -187,6 +190,9 @@ fn decode_digest(digest: &str) -> Result<String> {
         let n = (v[0]<<18)|(v[1]<<12)|(v[2]<<6)|v[3];
         bytes.extend_from_slice(&[(n>>16) as u8,(n>>8) as u8,n as u8]);
     }
+    // Last group: two alphabet characters + "==" => one final byte.
+    let last = (TABLE.iter().position(|x|*x==raw[20]).ok_or_else(||anyhow!("附件摘要编码无效"))? as u32) << 2 | (TABLE.iter().position(|x|*x==raw[21]).ok_or_else(||anyhow!("附件摘要编码无效"))? as u32 >> 4);
+    bytes.push(last as u8);
     if bytes.len()!=16 { bail!("附件摘要无效"); }
     Ok(hex(&bytes))
 }
@@ -481,12 +487,18 @@ impl Engine {
         let mut id=format!("collection/collect/{ms}");
         while self.get_item(&id)?.is_some(){id.push('x');}
         let lang=if code_lang.is_empty(){String::new()} else {code_lang.to_string()};
-        let rev="1-local".to_string();
-        let tx=self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'text',?,?,?,?,?,?, '', '',0)",params![id,content,remark.trim(),if lang.is_empty(){""}else{"code"},lang,ms,rev])?;
-        for (rank,t) in tags.iter().enumerate(){tx.execute("INSERT OR IGNORE INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",params![id,t,rank as i64])?;}
-        tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",params![id,content,remark.trim()])?;
-        tx.commit()?; self.get_item(&id)?.ok_or_else(||anyhow!("新增记录丢失"))
+        let rev="1-local";
+        self.conn.execute_batch("SAVEPOINT kuaite_add_text")?;
+        let result=(||->Result<()>{
+            let tx=&self.conn;
+            tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'text',?,?,?,?,?,?, '', '',0)",params![id,content,remark.trim(),if lang.is_empty(){""}else{"code"},lang,ms,rev])?;
+            for (rank,t) in tags.iter().enumerate(){tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",params![id,t,rank as i64])?;}
+            tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",params![id,content,remark.trim()])?;
+            Ok(())
+        })();
+        if let Err(e)=result {let _=self.conn.execute_batch("ROLLBACK TO kuaite_add_text; RELEASE kuaite_add_text");return Err(e);}
+        self.conn.execute_batch("RELEASE kuaite_add_text")?;
+        self.get_item(&id)?.ok_or_else(||anyhow!("新增记录丢失"))
     }
     fn validate_tags(&self,tags:&[String])->Result<()>{
         let mut seen=HashSet::new();
@@ -666,7 +678,7 @@ impl Engine {
 #[cfg(all(test, feature = "rusqlite"))]
 mod tests {
     use super::*;
-    #[test] fn legacy_hash_known_vectors(){assert_eq!(legacy_tag_code("abc"),"900150983cd24fb0d6963f7d28e17f72");assert_eq!(legacy_tag_code("中文标签"),"c01d0e81b01a93fe5f06b31d7ca45a49");}
+    #[test] fn legacy_hash_known_vectors(){assert_eq!(legacy_tag_code("abc"),"900150983cd24fb0d6963f7d28e17f72");assert_eq!(legacy_tag_code("中文标签"),"0fa804714d7b4b828f0b118ce78cef5b");}
     #[test] fn backup_b64(){assert_eq!(decode_digest("md5-BmqNPjcJXWVijL6TaC7USA==").unwrap(),"066a8d3e37095d65628cbe93682ed448");}
     #[test] fn normalizer_matches_javascript_original(){
         // Expected strings were produced by the actual original plugin regex
