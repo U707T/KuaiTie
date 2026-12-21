@@ -12,12 +12,27 @@ mod view;
 #[path = "view.rs"]
 mod view;
 
+/// Release builds use the Windows GUI subsystem, so a console launched with
+/// `KuaiTie --version` gets no stdout by default. Attach to the caller's console
+/// (when there is one) and write there; without a console this is a no-op.
+#[cfg(all(windows, feature = "desktop"))]
+fn print_to_console(text: &str) {
+    use std::io::Write;
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    if let Ok(mut out) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        let _ = writeln!(out, "{text}");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "desktop")]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|x| x == "--version") {
-            println!("KuaiTie {}", env!("CARGO_PKG_VERSION"));
+            print_to_console(&format!("KuaiTie {}", env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
         let app_icon =
