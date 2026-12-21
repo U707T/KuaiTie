@@ -20,6 +20,7 @@ fn now_ms() -> i64 {
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 pub fn sha256(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
 /// The original tag code is MD5 of its UTF-8 name, enabling lossless migration.
+#[allow(clippy::chunks_exact_to_as_chunks)] // explicit RFC1321 block indexing keeps MSRV at 1.88
 pub fn legacy_tag_code(name: &str) -> String {
     // RFC 1321, sufficient for identifiers; never used for authentication.
     const S: [u32; 64] = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
@@ -309,22 +310,22 @@ impl Engine {
         Ok(())
     }
     pub fn counts(&self)->Result<Counts>{
-        let mut c=Counts::default();
-        c.items=self.num("SELECT COUNT(*) FROM items")? as usize;
-        c.text=self.num("SELECT COUNT(*) FROM items WHERE kind='text'")? as usize;
-        c.images=self.num("SELECT COUNT(*) FROM items WHERE kind='image'")? as usize;
-        c.with_remark=self.num("SELECT COUNT(*) FROM items WHERE remark<>''")? as usize;
-        c.with_tags=self.num("SELECT COUNT(*) FROM item_tags GROUP BY item_id")? as usize;
-        c.tag_links=self.num("SELECT COUNT(*) FROM item_tags")? as usize;
-        c.tags=self.num("SELECT COUNT(*) FROM tags")? as usize;
-        c.tags_used=self.num("SELECT COUNT(DISTINCT tag_code) FROM item_tags")? as usize;
-        c.usage=self.num("SELECT COUNT(*) FROM usage_log")? as usize;
-        c.attachments=self.num("SELECT COUNT(*) FROM attachments")? as usize;
-        c.referenced_attachments=self.num("SELECT COUNT(DISTINCT image_digest) FROM items WHERE kind='image'")? as usize;
-        c.pins=self.num("SELECT COUNT(*) FROM tag_pins")? as usize;
-        c.deleted_items=self.num("SELECT COUNT(*) FROM deleted_items")? as usize;
-        c.deleted_tags=self.num("SELECT COUNT(*) FROM deleted_tags")? as usize;
-        Ok(c)
+        Ok(Counts {
+            items: self.num("SELECT COUNT(*) FROM items")? as usize,
+            text: self.num("SELECT COUNT(*) FROM items WHERE kind='text'")? as usize,
+            images: self.num("SELECT COUNT(*) FROM items WHERE kind='image'")? as usize,
+            with_remark: self.num("SELECT COUNT(*) FROM items WHERE remark<>''")? as usize,
+            with_tags: self.num("SELECT COUNT(*) FROM item_tags GROUP BY item_id")? as usize,
+            tag_links: self.num("SELECT COUNT(*) FROM item_tags")? as usize,
+            tags: self.num("SELECT COUNT(*) FROM tags")? as usize,
+            tags_used: self.num("SELECT COUNT(DISTINCT tag_code) FROM item_tags")? as usize,
+            usage: self.num("SELECT COUNT(*) FROM usage_log")? as usize,
+            attachments: self.num("SELECT COUNT(*) FROM attachments")? as usize,
+            referenced_attachments: self.num("SELECT COUNT(DISTINCT image_digest) FROM items WHERE kind='image'")? as usize,
+            pins: self.num("SELECT COUNT(*) FROM tag_pins")? as usize,
+            deleted_items: self.num("SELECT COUNT(*) FROM deleted_items")? as usize,
+            deleted_tags: self.num("SELECT COUNT(*) FROM deleted_tags")? as usize,
+        })
     }
     fn num(&self,s:&str)->Result<i64>{Ok(self.conn.query_row(s,[],|r|r.get(0))?)}
     fn attachment_file(&self,digest:&str)->PathBuf { self.root.join("attachments").join(digest) }
@@ -389,7 +390,7 @@ impl Engine {
                 // names are never overwritten.
                 for done in &published { let _=fs::remove_file(done); }
                 for (tmp,_) in &staged { let _=fs::remove_file(tmp); }
-                let rollback=self.restore_snapshot(previous,&data);
+                let rollback=self.restore_snapshot(previous,data);
                 return Err(anyhow!("发布附件失败：{err}；回滚{}",if rollback.is_ok(){"成功"}else{"未完成，请使用导入前备份"}));
             }
             published.push(dest.clone());
