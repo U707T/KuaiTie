@@ -8,7 +8,7 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 
 在 [GitHub Actions](https://github.com/U707T/KuaiTie/actions/workflows/ci.yml) 查看每次构建的实际结果。通过时，该次运行页面的 **Artifacts → KuaiTie-windows-x64** 提供便携 ZIP。解压到独立目录，运行 `KuaiTie.exe`；不需要 Rust、Node.js、管理员权限或联网。
 
-本仓库不自动发布 Release。本地只做源码编辑和轻量静态检查；Rust 编译、格式检查、Clippy、单元测试、离屏界面渲染测试及 Windows 可执行文件构建都由 GitHub Actions 托管 runner 完成，本项目的构建流程不需要在本机安装或调用 Rust 工具链。依赖版本以 `Cargo.toml` 里的具体版本声明为准；仓库当前没有提交 `Cargo.lock`，实际解析到的依赖以该次 CI 日志为准。
+本仓库不自动发布 Release。本地只做源码编辑和轻量静态检查；Rust 编译、格式检查、Clippy、单元测试、离屏界面渲染测试及 Windows 可执行文件构建都由 GitHub Actions 托管 runner 完成，本项目的构建流程不需要在本机安装或调用 Rust 工具链。依赖版本已在 `Cargo.lock` 中锁定（`Cargo.toml` 给出版本要求），CI 的 clippy、测试与 release 构建都使用 `--locked`，依赖漂移会直接让构建失败。
 
 ## 从「备忘快贴」迁移
 

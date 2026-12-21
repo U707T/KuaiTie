@@ -43,13 +43,15 @@
 
 下载后的 SHA-256：
 
-以最终提交（`84f0ca3`）的 run [50895534049](https://github.com/U707T/KuaiTie/actions/runs/50895534049) 制品为准：
+以最终提交（`0b1df92`，已固化 `Cargo.lock` 并用 `--locked` 构建）的 run [50899212252](https://github.com/U707T/KuaiTie/actions/runs/50899212252) 制品为准：
 
 ```text
-84CCF579A765681775C382F9F360FEFBE96B3ECE1D5E5A9B33492249E310F1B4  KuaiTie-windows-x64.zip
-DDAABBA1C04DFBBE0A68C5F8526D4C7B55F395CECB8466942B26E8CE80E160C6  KuaiTie.exe（28,876,800 B）
-1590BDC87DE93D605977AE699579D37696F53A18F36CF092615C872CB980C17E  kuaitie-cli.exe（2,319,872 B）
+53C3B3AED3816F23EB567E8D658CCDD9D4CFC561F0C8B805D4840AB4A7E50E23  KuaiTie-windows-x64.zip
+FE38C9B7F0F59D8217FCF2211853F1AE3BCB7D32A8F5C7069AA4A2F14DBD6395  KuaiTie.exe（28,886,016 B）
+B421A03887B6CF9AAFC606C0A0B7A2930ACC56BFCE2132FBFB0A336A2D63DD88  kuaitie-cli.exe（2,319,872 B）
 ```
+
+依赖已锁定：`Cargo.lock` 由 CI 首次解析后提交进仓库（`eframe 0.31.1` / `wgpu 24.0.5` / `rusqlite 0.32.1` 等），此后 clippy、测试与 release 构建全部带 `--locked`。
 
 ## 4. 本地端到端验收（使用上面下载的制品）
 
@@ -127,5 +129,5 @@ export --sqlite：items 16715 / tags 13581 / integrity_check = ok
 - 真实窗口交互：全局热键在真实 Windows 焦点/占用下的行为、隐藏后热键唤回、点击穿透与 AlwaysOnTop 视觉、粘贴注入到不同目标程序（含以管理员身份运行的目标会被 UIPI 拦截）。
 - 截图在多显示器、混合 DPI、透明窗口场景下的实际画面与内存占用。
 - 16k+ 条真实数据的流畅度与首次迁移耗时（CI 只用合成数据；本地未构建图形界面）。
-- `Cargo.lock` 未提交，依赖解析以各次 CI 日志为准；首次成功后可固化并改回 `--locked`。
+- ~~`Cargo.lock` 未提交~~：已由 CI 解析后提交，构建改为 `--locked`；后续升级依赖需显式更新锁文件。
 - 从真实「备忘快贴」备份（`备忘快贴-备份-20261222.json`，16,715 条 / 56 附件）的完整迁移未在本机执行；该文件含个人内容，未上传 CI。
