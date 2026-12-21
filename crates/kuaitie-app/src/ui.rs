@@ -286,6 +286,7 @@ impl KuaiTie {
             return;
         }
         if self.menu_note.is_some()&&esc {self.menu_note=None;return;}
+        if esc&&!typing{ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));return;}
         if typing&&!search_focus{return;}
         if !self.batch && !self.results.is_empty(){
             if down||right {if self.selected+1<self.results.len(){self.selected+=1;self.scroll_to_selected=true;}}
@@ -399,8 +400,8 @@ impl KuaiTie {
         if self.scroll_to_selected { let y=selected as f32*(row+10.0); let view=output.inner_rect; let offset=if y<view.top(){y-view.top()}else if y+row>view.bottom(){y+row-view.bottom()}else{0.0}; if offset!=0.0 { let mut st=output.state.clone(); st.offset.y=(st.offset.y+offset).max(0.0); ctx.data_mut(|d|d.insert_persistent::<egui::scroll_area::State>(egui::Id::new(MAIN_SCROLL),st)); } self.scroll_to_selected=false; }
         if let Some(idx)=secondary_idx { self.selected=idx; if let Some(id)=ids.get(idx){ self.menu_note=Some((id.clone(),pointer.unwrap_or(egui::pos2(120.0,120.0)))); } }
         if let Some(idx)=clicked{self.selected=idx;self.scroll_to_selected=false;}
-        if let Some(idx)=double{if let Some(item)=self.results.get(idx).cloned(){self.selected=idx;self.copy(ctx,&item,None,true);}}
-        if self.batch { if let Some(id)=toggled { if !self.batch_ids.remove(&id){self.batch_ids.insert(id);} } }
+        if let Some(idx)=double{if !self.batch{if let Some(item)=self.results.get(idx).cloned(){self.selected=idx;self.copy(ctx,&item,None,true);}}}
+        if self.batch { let toggle=toggled.or_else(||clicked.map(|idx|ids[idx].clone())); if let Some(id)=toggle { if !self.batch_ids.remove(&id){self.batch_ids.insert(id);} } }
         if let Some(item)=open_img{if let Some(e)=self.engine.as_ref(){if let Ok(bytes)=e.attachment_bytes(&item.image_digest){let ext=if item.image_mime=="image/png"{"png"}else{"jpg"};let target=self.data_root.join("preview").join(format!("{}.{ext}",item.image_digest));if std::fs::create_dir_all(target.parent().unwrap()).is_ok()&&std::fs::write(&target,&bytes).is_ok(){let _=std::process::Command::new("explorer.exe").arg(&target).spawn();}}}}
         // Cards are virtualized; the footer shows the count and supports paging.
         ui.horizontal(|ui|{
