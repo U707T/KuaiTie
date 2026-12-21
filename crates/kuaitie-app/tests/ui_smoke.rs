@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 #[path = "../src/view.rs"]
 mod view;
+#[allow(dead_code)]
+#[path = "../src/hotkeys.rs"]
+mod hotkeys;
 use eframe::egui::{self, Context, RawInput};
 use kuaitie_core::{Engine, Item};
 use std::collections::HashMap;
@@ -87,4 +90,14 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
     assert_eq!(view::truncate_chars("快贴",1),"快…");assert_eq!(view::truncate_chars("ok",8),"ok");
     let mut tags=vec![kuaitie_core::Tag{code:"1".into(),name:"Zeta".into(),explain:String::new(),icon:String::new(),rev:String::new()},kuaitie_core::Tag{code:"2".into(),name:"alpha".into(),explain:String::new(),icon:String::new(),rev:String::new()},kuaitie_core::Tag{code:"3".into(),name:"中文".into(),explain:String::new(),icon:String::new(),rev:String::new()}];
     view::tag_sort(&mut tags);assert_eq!(tags[0].name,"Zeta");assert_eq!(tags[1].name,"alpha");
+}
+
+#[test]
+fn hotkey_parser_validates_shortcuts(){
+    let h=hotkeys::parse(hotkeys::DEFAULT_HOTKEY).unwrap();
+    assert_eq!(hotkeys::vk(h),Some(0x20));
+    assert!(hotkeys::parse("Ctrl+Shift+K").unwrap().shift);
+    assert_eq!(hotkeys::vk(hotkeys::parse("Shift+F12").unwrap()),Some(0x7b));
+    assert!(hotkeys::parse("Ctrl+").is_none());
+    assert!(hotkeys::parse("F25").is_none());
 }
