@@ -714,4 +714,54 @@ mod tests {
         assert!(e.attachment_bytes(&i.image_digest).is_err());
         drop(e); fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn json_import_roundtrip_preserves_references_and_unreferenced_blobs(){
+        let dir=std::env::temp_dir().join(format!("kuaite-import-test-{}",now_ms()));
+        let bdir=dir.join("backup");fs::create_dir_all(bdir.join("attachments")).unwrap();
+        let png1=b"\x89PNG\r\n\x1a\nfirst-synthetic-png";let png2=b"\x89PNG\r\n\x1a\nsecond-synthetic-png";
+        fs::write(bdir.join("attachments/a.png"),png1).unwrap();fs::write(bdir.join("attachments/b.png"),png2).unwrap();
+        let enc=|b:&[u8]| {let table=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";let mut out=String::from("md5-");for ch in b.chunks(3){let n=((ch[0] as u32)<<16)|((ch.get(1).copied().unwrap_or(0) as u32)<<8)|(ch.get(2).copied().unwrap_or(0) as u32);out.push(table[((n>>18)&63) as usize] as char);out.push(table[((n>>12)&63) as usize] as char);out.push(if ch.len()>1{table[((n>>6)&63) as usize] as char}else{'='});out.push(if ch.len()>2{table[(n&63) as usize] as char}else{'='});}out};
+        let d1=sha256(png1);let d2=sha256(png2);
+        let doc=serde_json::json!({
+            "format":"utools-collection-backup","formatVersion":1,
+            "tags":[{"code":"tag-a","name":"合成标签","explain":"标签","icon":"tag.png"},{"code":"tag-b","name":"第二个标签"}],
+            "attachments":[
+                {"digest":enc(&[1u8;16]),"contentType":"image/png","length":png1.len(),"file":"attachments/a.png","sha256":d1,"md5Verified":false},
+                {"digest":enc(&[2u8;16]),"contentType":"image/png","length":png2.len(),"file":"attachments/b.png","sha256":d2}
+            ],
+            "items":[
+                {"id":"collection/collect/1","type":"text","content":"first\r\n  second","remark":"  note  ","codeLang":"rust","createdMs":123,"rev":"1-a","tags":[{"code":"tag-a"},{"code":"tag-a"},{"code":"tag-b"}]},
+                {"id":"collection/collect/2","type":"image","image":{"digest":d1,"contentType":"image/png"},"remark":"pic","createdMs":124,"tags":[{"code":"tag-a"}]}
+            ],
+            "usage":[{"itemId":"collection/collect/1","count":7,"useAtMs":555}],
+            "deleted":{"collectionTombstones":["collection/collect/deleted",{"id":"collection/collect/deleted2"}],"tagTombstones":["//feature/collection/dead"]}
+        });
+        let file=bdir.join("backup.json");fs::write(&file,serde_json::to_vec(&doc).unwrap()).unwrap();
+        let snap=read_legacy_backup(&file).unwrap();
+        assert_eq!(snap.items.len(),2);assert_eq!(snap.items[0].tags,vec!["tag-a","tag-b"]);assert_eq!(snap.items[1].image_digest,d1);assert_eq!(snap.attachments.len(),2);assert_eq!(snap.deleted_items.len(),2);assert_eq!(snap.usage[0].count,7);
+        let mut e=Engine::open(&dir.join("db/kuaitie.db")).unwrap();let report=e.import_file(&file).unwrap();
+        assert_eq!(report.counts.items,2);assert_eq!(report.counts.text,1);assert_eq!(report.counts.images,1);assert_eq!(report.counts.tag_links,3);assert_eq!(report.counts.attachments,2);assert_eq!(report.counts.referenced_attachments,1);assert_eq!(report.counts.deleted_items,2);assert_eq!(report.counts.usage,1);
+        assert_eq!(e.attachment_bytes(&d1).unwrap(),png1);assert_eq!(e.attachment_bytes(&d2).unwrap(),png2);assert_eq!(e.query("second note","",&10).unwrap().len(),1);assert_eq!(e.query("SECOND note","tag-a",&10).unwrap().len(),1);assert_eq!(e.query("second","tag-b",&10).unwrap().len(),0);
+        assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().use_count,7);assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().remark,"note");
+        e.integrity_check().unwrap();
+        // Corrupt a source attachment after import; application copy stays intact.
+        fs::write(bdir.join("attachments/a.png"),b"modified source").unwrap();assert_eq!(e.attachment_bytes(&d1).unwrap(),png1);
+        drop(e);let _=fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn malformed_references_and_path_traversal_are_rejected_before_writes(){
+        let dir=std::env::temp_dir().join(format!("kuaite-reject-test-{}",now_ms()));fs::create_dir_all(&dir).unwrap();
+        let cases=[
+            serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"text","content":"x","tags":[{"code":"missing"}]}],"usage":[],"attachments":[],"deleted":{}}),
+            serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"text","content":"x","tags":[]},{"id":"i","type":"text","content":"y","tags":[]}],"usage":[],"attachments":[],"deleted":{}}),
+            serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"image","image":{"digest":"00000000000000000000000000000000","contentType":"image/png"},"tags":[]}],"usage":[],"attachments":[],"deleted":{}}),
+            serde_json::json!({"format":"other","formatVersion":1,"tags":[],"items":[],"usage":[],"attachments":[],"deleted":{}}),
+        ];
+        for (i,doc) in cases.iter().enumerate(){let p=dir.join(format!("{i}.json"));fs::write(&p,serde_json::to_vec(doc).unwrap()).unwrap();assert!(read_legacy_backup(&p).is_err());}
+        let png=b"\x89PNG\r\n\x1a\npath-check";fs::write(dir.join("inside.png"),png).unwrap();
+        let out=dir.join("outside.png");fs::write(&out,png).unwrap();
+        let doc=serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[],"usage":[],"attachments":[{"digest":"AQEBAQEBAQEBAQEBAQEBAQ==","contentType":"image/png","length":png.len(),"file":"../outside.png","sha256":sha256(png)}],"deleted":{}});
+        let p=dir.join("escape.json");fs::write(&p,serde_json::to_vec(&doc).unwrap()).unwrap();assert!(read_legacy_backup(&p).is_err());        let _=fs::remove_dir_all(&dir);
+    }
 }
