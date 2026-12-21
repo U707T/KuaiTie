@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SCHEMA_VERSION: i64 = 2;
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Import-time bound for a legacy label; the editor still caps new ones at 60.
+pub const MAX_TAG_NAME_CHARS: usize = 512;
 
 /// Only this export shape is importable; KuaiTie's own `--json` snapshot is a
 /// different, read-only document.
@@ -561,7 +563,10 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     let mut tags = Vec::with_capacity(raw.tags.len());
     for t in raw.tags {
         let name = t.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 60 {
+        // The editor keeps new labels under 60 characters, but older data and
+        // the original plugin's own imports contain longer names; refuse only
+        // what is clearly corrupt so a real backup is never rejected.
+        if name.is_empty() || name.chars().count() > MAX_TAG_NAME_CHARS {
             bail!("标签名称长度无效");
         }
         if t.code.trim().is_empty() || t.code.chars().count() > 256 {
@@ -695,11 +700,12 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
                 last_used_ms: 0,
             });
         } else {
+            // Historical data can contain whitespace-only notes (for example a
+            // record that was emptied later). They are kept instead of dropped,
+            // and they never participate in the duplicate-body check, because
+            // many such notes legitimately share the empty body.
             let body = content.trim();
-            if body.is_empty() {
-                bail!("文本条目内容为空：{}", i.id);
-            }
-            if !bodies.insert(body.to_string()) {
+            if !body.is_empty() && !bodies.insert(body.to_string()) {
                 bail!("备份中有重复正文：{}", i.id);
             }
             items.push(Item {
@@ -2116,6 +2122,34 @@ mod tests {
         drop(e);
         fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn whitespace_only_text_note_is_preserved_on_import() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-empty-note-{}", now_ms()));
+        let bdir = dir.join("backup");
+        fs::create_dir_all(&bdir).unwrap();
+        let doc = serde_json::json!({
+            "format": "utools-collection-backup",
+            "formatVersion": 1,
+            "tags": [{"code": "tag-a", "name": "旧标签"}],
+            "attachments": [],
+            "items": [
+                {"id": "collection/collect/1", "type": "text", "content": "   \r\n ", "remark": "只有备注", "createdMs": 10, "tags": [{"code": "tag-a"}]},
+                {"id": "collection/collect/2", "type": "text", "content": "   ", "createdMs": 11, "tags": []}
+            ],
+            "usage": [],
+            "deleted": {}
+        });
+        let file = bdir.join("backup.json");
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut e = Engine::open(&dir.join("k.db")).unwrap();
+        let report = e.import_file(&file).unwrap();
+        assert_eq!(report.counts.text, 2);
+        assert_eq!(e.query("只有备注", "", 10).unwrap().len(), 1);
+        e.integrity_check().unwrap();
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn empty_engine_reports_zero_counts() {
         let e = Engine::open_in_memory().unwrap();
