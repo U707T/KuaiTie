@@ -32,7 +32,7 @@ pub fn legacy_tag_code(name: &str) -> String {
     let (mut a0,mut b0,mut c0,mut d0) = (0x67452301u32,0xefcdab89,0x98badcfe,0x10325476);
     for chunk in msg.chunks_exact(64) {
         let m: Vec<u32> = chunk.chunks_exact(4).map(|b| u32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
-        let (mut a,mut b,mut c,mut d)=(a0,b0,c0,d0);
+        let (mut a,mut b,mut c,mut d):(u32,u32,u32,u32)=(a0,b0,c0,d0);
         for i in 0..64 {
             let (f,g)=if i<16 {((b&c)|(!b&d),i)} else if i<32 {((d&b)|(!d&c),(5*i+1)%16)} else if i<48 {(b^c^d,(3*i+5)%16)} else {(c^(b|!d),(7*i)%16)};
             let tmp=d; d=c; c=b; b=b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i])); a=tmp;
@@ -189,7 +189,7 @@ fn decode_digest(digest: &str) -> Result<String> {
     if bytes.len()!=16 { bail!("附件摘要无效"); }
     Ok(hex(&bytes))
 }
-fn unique_insert<T>(set: &mut HashSet<T>, value: T, what: &str) -> Result<()> { if !set.insert(value) { bail!("备份中有重复{what}"); } Ok(()) }
+fn unique_insert<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, value: T, what: &str) -> Result<()> { if !set.insert(value) { bail!("备份中有重复{what}"); } Ok(()) }
 
 /// Imports the KuaiTie-readable backup, validating references and attachment
 /// integrity before touching the database. No source file is ever modified.
@@ -281,7 +281,7 @@ impl Engine {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent)=path.parent() { fs::create_dir_all(parent)?; }
         let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let mut conn=Connection::open(path).context("打开 KuaiTie 数据库失败")?;
+        let conn=Connection::open(path).context("打开 KuaiTie 数据库失败")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         let mut e=Self{conn,root}; e.migrate()?; Ok(e)
@@ -440,7 +440,7 @@ impl Engine {
         if path.exists(){bail!("导出目标已存在，请选择新文件名");}
         self.conn.execute("VACUUM INTO ?1",[path.to_string_lossy().to_string()])?; Ok(())
     }
-    pub fn get_item(&self,id:&str)->Result<Option<Item>>{ let mut snap=self.snapshot()?; Ok(snap.items.drain(..).find(|i|i.id==id)) }
+    pub fn get_item(&self,id:&str)->Result<Option<Item>>{ let snap=self.snapshot()?; Ok(snap.items.into_iter().find(|i|i.id==id)) }
     pub fn tags_with_counts(&self)->Result<Vec<(Tag,i64)>>{
         Ok(self.conn.prepare("SELECT t.code,t.name,t.explain,t.icon,t.rev,COUNT(it.item_id) FROM tags t LEFT JOIN item_tags it ON it.tag_code=t.code GROUP BY t.code ORDER BY t.name")?.query_map([],|r|Ok((Tag{code:r.get(0)?,name:r.get(1)?,explain:r.get(2)?,icon:r.get(3)?,rev:r.get(4)?},r.get(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -569,7 +569,7 @@ impl Engine {
             tx.execute("INSERT OR IGNORE INTO deleted_items(id) VALUES(?)",[id])?;
             for pin in &pins {
                 let rest=pin.1.split('\u{1f}').filter(|s|!s.is_empty()&&*s!=id.as_str()).collect::<Vec<_>>().join("\u{1f}");
-                if rest.is_empty(){tx.execute("DELETE FROM tag_pins WHERE tag_code=?",[pin.0])?;}else{tx.execute("UPDATE tag_pins SET item_ids=? WHERE tag_code=?",params![rest,pin.0])?;}
+                if rest.is_empty(){tx.execute("DELETE FROM tag_pins WHERE tag_code=?",[pin.0])?;}else{tx.execute("UPDATE tag_pins SET item_ids=? WHERE tag_code=?",params![rest,pin.0.as_str()])?;}
             }
             if i.kind=="image" && !i.image_digest.is_empty() {
                 let shared:i64=tx.query_row("SELECT COUNT(*) FROM items WHERE image_digest=?",[&i.image_digest],|r|r.get(0))?;
