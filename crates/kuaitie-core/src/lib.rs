@@ -140,7 +140,7 @@ struct RawBackup {
     tags: Vec<RawTag>, items: Vec<RawItem>, usage: Vec<RawUsage>, attachments: Vec<RawAttachment>, deleted: RawDeleted,
 }
 #[derive(Deserialize)]
-struct RawTag { code: String, name: String, explain: Option<String>, icon: Option<String>, rev: Option<String>, #[serde(rename="rawId")] raw_id: Option<String> }
+struct RawTag { code: String, name: String, explain: Option<String>, icon: Option<String>, rev: Option<String>,  }
 #[derive(Deserialize)]
 struct RawItem {
     id: String, #[serde(rename="type")] kind: Option<String>, content: Option<String>, remark: Option<String>,
