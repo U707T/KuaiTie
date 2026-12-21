@@ -28,7 +28,9 @@ export 不会覆盖已有目标文件。JSON 导出是只读快照，不能作�
 /// equivalent; specifying the same option twice is rejected instead of silently
 /// using one of them.
 fn flag(args: &[String], key: &str) -> Result<Option<String>> {
-    let mut seen = args.iter().filter(|s| s.as_str() == key || s.starts_with(&format!("{key}=")));
+    let mut seen = args
+        .iter()
+        .filter(|s| s.as_str() == key || s.starts_with(&format!("{key}=")));
     let next = seen.next();
     if seen.next().is_some() {
         bail!("{key} 重复指定");
@@ -48,7 +50,8 @@ fn flag(args: &[String], key: &str) -> Result<Option<String>> {
     Ok(None)
 }
 fn has(args: &[String], key: &str) -> bool {
-    args.iter().any(|s| s.as_str() == key || s.starts_with(&format!("{key}=")))
+    args.iter()
+        .any(|s| s.as_str() == key || s.starts_with(&format!("{key}=")))
 }
 fn required(args: &[String], key: &str) -> Result<String> {
     flag(args, key)?.ok_or_else(|| anyhow!("缺少 {key}"))
@@ -106,7 +109,10 @@ fn target_file(args: &[String], key: &str) -> Result<Option<PathBuf>> {
 }
 fn refuse_overwrite(path: &Path) -> Result<()> {
     if path.exists() {
-        bail!("导出目标 {} 已存在；为保护现有文件，请换一个新文件名", path.display());
+        bail!(
+            "导出目标 {} 已存在；为保护现有文件，请换一个新文件名",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -172,7 +178,12 @@ fn run() -> Result<()> {
                 with_tags: snap.items.iter().filter(|i| !i.tags.is_empty()).count(),
                 tag_links: snap.items.iter().map(|i| i.tags.len()).sum(),
                 tags: snap.tags.len(),
-                tags_used: snap.items.iter().flat_map(|i| i.tags.iter()).collect::<HashSet<_>>().len(),
+                tags_used: snap
+                    .items
+                    .iter()
+                    .flat_map(|i| i.tags.iter())
+                    .collect::<HashSet<_>>()
+                    .len(),
                 usage: snap.usage.len(),
                 attachments: snap.attachments.len(),
                 referenced_attachments: snap
@@ -220,7 +231,10 @@ fn run() -> Result<()> {
             if root.is_dir() {
                 let mut entries = fs::read_dir(&root)?;
                 if entries.next().is_some() {
-                    bail!("目标目录 {} 非空；请指定新的空目录，避免与现有文件混用", root.display());
+                    bail!(
+                        "目标目录 {} 非空；请指定新的空目录，避免与现有文件混用",
+                        root.display()
+                    );
                 }
             }
             let start = Instant::now();
@@ -234,7 +248,7 @@ fn run() -> Result<()> {
                 }
             };
             let report = match e.import_file(&p).with_context(|| {
-                "导入失败：只接受 uTools 备份格式 1；KuaiTie 自己的 --json 导出是只读快照，不能作为导入源"
+                "无法导入（只接受 uTools 备份格式 1；KuaiTie 自己的 --json 导出是只读快照，不是导入源）"
             }) {
                 Ok(r) => r,
                 Err(err) => {
@@ -316,8 +330,16 @@ fn run() -> Result<()> {
                     println!(
                         "{}  [{}] {}",
                         row.id,
-                        if row.kind == "image" { "图片" } else { row.code_lang.as_str() },
-                        if row.kind == "image" { row.remark.as_str() } else { row.content.lines().next().unwrap_or("") }
+                        if row.kind == "image" {
+                            "图片"
+                        } else {
+                            row.code_lang.as_str()
+                        },
+                        if row.kind == "image" {
+                            row.remark.as_str()
+                        } else {
+                            row.content.lines().next().unwrap_or("")
+                        }
                     );
                 }
             }

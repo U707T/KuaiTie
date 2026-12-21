@@ -3,14 +3,34 @@
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Chord { pub ctrl: bool, pub alt: bool, pub shift: bool, pub key: Key }
+pub struct Chord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: Key,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Char(char), F(u8), Space }
+pub enum Key {
+    Char(char),
+    F(u8),
+    Space,
+}
 
 pub fn parse(input: &str) -> Option<Chord> {
-    let mut chord = Chord { ctrl: false, alt: false, shift: false, key: Key::Space };
-    let parts: Vec<&str> = input.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() { return None; }
+    let mut chord = Chord {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: Key::Space,
+    };
+    let parts: Vec<&str> = input
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
     for (i, part) in parts.iter().enumerate() {
         let lower = part.to_ascii_lowercase();
         if i + 1 == parts.len() {
@@ -21,7 +41,11 @@ pub fn parse(input: &str) -> Option<Chord> {
             };
             // RegisterHotKey cannot bind the F13–F24 codes on ordinary
             // keyboards, so the parser only accepts the reachable F1–F12.
-            if let Key::F(n) = key { if !(1..=12).contains(&n) { return None; } }
+            if let Key::F(n) = key {
+                if !(1..=12).contains(&n) {
+                    return None;
+                }
+            }
             chord.key = key;
         } else {
             match lower.as_str() {
@@ -49,13 +73,21 @@ pub fn vk(chord: Chord) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn default_is_valid() {
+    #[test]
+    fn default_is_valid() {
         let c = parse(DEFAULT_HOTKEY).unwrap();
-        assert!(c.ctrl && c.alt && !c.shift); assert_eq!(c.key, Key::Space); assert_eq!(vk(c), Some(0x20));
+        assert!(c.ctrl && c.alt && !c.shift);
+        assert_eq!(c.key, Key::Space);
+        assert_eq!(vk(c), Some(0x20));
     }
-    #[test] fn accepts_letters_and_f_keys() {
-        assert_eq!(parse("Shift+F12").unwrap().key, Key::F(12)); assert_eq!(vk(parse("shift+f12").unwrap()), Some(0x7b));
+    #[test]
+    fn accepts_letters_and_f_keys() {
+        assert_eq!(parse("Shift+F12").unwrap().key, Key::F(12));
+        assert_eq!(vk(parse("shift+f12").unwrap()), Some(0x7b));
         assert_eq!(vk(parse("Ctrl+Shift+K").unwrap()), Some(0x4b));
-        assert_eq!(parse("Meta+X"), None); assert_eq!(parse("Ctrl+"), None); assert_eq!(parse("F13"), None); assert_eq!(parse("F25"), None);
+        assert_eq!(parse("Meta+X"), None);
+        assert_eq!(parse("Ctrl+"), None);
+        assert_eq!(parse("F13"), None);
+        assert_eq!(parse("F25"), None);
     }
 }

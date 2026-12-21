@@ -44,42 +44,98 @@ const WIPE_TABLES: [&str; 9] = [
 ];
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
-pub fn sha256(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
 /// The original tag code is MD5 of its UTF-8 name, enabling lossless migration.
 pub fn legacy_tag_code(name: &str) -> String {
     // RFC 1321, sufficient for identifiers; never used for authentication.
-    const S: [u32; 64] = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
-    const K: [u32; 64] = [0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
     let mut msg = name.as_bytes().to_vec();
     let bits = (msg.len() as u64).wrapping_mul(8);
     msg.push(0x80);
-    while msg.len() % 64 != 56 { msg.push(0); }
-    msg.extend_from_slice(&bits.to_le_bytes());
-    let (mut a0,mut b0,mut c0,mut d0) = (0x67452301u32,0xefcdab89,0x98badcfe,0x10325476);
-    for chunk in msg.chunks_exact(64) {
-        let m: Vec<u32> = chunk.chunks_exact(4).map(|b| u32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
-        let (mut a,mut b,mut c,mut d):(u32,u32,u32,u32)=(a0,b0,c0,d0);
-        for i in 0..64 {
-            let (f,g)=if i<16 {((b&c)|(!b&d),i)} else if i<32 {((d&b)|(!d&c),(5*i+1)%16)} else if i<48 {(b^c^d,(3*i+5)%16)} else {(c^(b|!d),(7*i)%16)};
-            let tmp=d; d=c; c=b; b=b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i])); a=tmp;
-        }
-        a0=a0.wrapping_add(a); b0=b0.wrapping_add(b); c0=c0.wrapping_add(c); d0=d0.wrapping_add(d);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
     }
-    let mut bytes=[0u8;16]; bytes[..4].copy_from_slice(&a0.to_le_bytes()); bytes[4..8].copy_from_slice(&b0.to_le_bytes()); bytes[8..12].copy_from_slice(&c0.to_le_bytes()); bytes[12..].copy_from_slice(&d0.to_le_bytes()); hex(&bytes)
+    msg.extend_from_slice(&bits.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let m: Vec<u32> = chunk
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let (mut a, mut b, mut c, mut d): (u32, u32, u32, u32) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = if i < 16 {
+                ((b & c) | (!b & d), i)
+            } else if i < 32 {
+                ((d & b) | (!d & c), (5 * i + 1) % 16)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) % 16)
+            } else {
+                (c ^ (b | !d), (7 * i) % 16)
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..4].copy_from_slice(&a0.to_le_bytes());
+    bytes[4..8].copy_from_slice(&b0.to_le_bytes());
+    bytes[8..12].copy_from_slice(&c0.to_le_bytes());
+    bytes[12..].copy_from_slice(&d0.to_le_bytes());
+    hex(&bytes)
 }
 
 /// Horizontal (in-line) whitespace: what JavaScript's `\s` accepts minus the
 /// line terminators `\n`, `\r`, `\u2028` and `\u2029`. U+FEFF counts as blank
 /// here, matching the original plugin's `[^\S\n]` class.
 fn is_h_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\u{000b}' | '\u{000c}' | '\u{00a0}' | '\u{1680}' | '\u{180e}'
-        | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    matches!(
+        c,
+        ' ' | '\t' | '\u{000b}' | '\u{000c}' | '\u{00a0}' | '\u{1680}' | '\u{180e}' | '\u{2000}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+    )
 }
 /// The `String.prototype.trim` character set: Unicode White_Space plus U+FEFF.
-fn is_js_space(c: char) -> bool { c.is_whitespace() || c == '\u{feff}' }
+fn is_js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
 
 /// Splits text into (line body, line terminator) pairs using the same line
 /// terminators as JavaScript's `/^/m`: CRLF, CR, LF, U+2028 and U+2029.
@@ -92,11 +148,22 @@ fn split_js_lines(input: &str) -> Vec<(&str, &str)> {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < input.len() {
-        let Some(c) = input[i..].chars().next() else { break };
+        let Some(c) = input[i..].chars().next() else {
+            break;
+        };
         let end = match c {
-            '\r' => if bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 },
+            '\r' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
             '\n' => i + 1,
-            _ => { i += c.len_utf8(); continue; }
+            _ => {
+                i += c.len_utf8();
+                continue;
+            }
         };
         lines.push((&input[start..i], &input[i..end]));
         start = end;
@@ -116,7 +183,9 @@ fn split_js_lines(input: &str) -> Vec<(&str, &str)> {
 /// * every line then loses its trailing horizontal whitespace, including when
 ///   no indentation was removed.
 pub fn normalize_capture(input: &str) -> String {
-    if !input.contains('\n') { return input.trim_matches(is_js_space).to_string(); }
+    if !input.contains('\n') {
+        return input.trim_matches(is_js_space).to_string();
+    }
     let lines = split_js_lines(input);
     let any_nonblank_line = lines
         .iter()
@@ -126,15 +195,23 @@ pub fn normalize_capture(input: &str) -> String {
         common = usize::MAX;
         for (body, _) in &lines {
             let indent = body.chars().take_while(|c| is_h_space(*c)).count();
-            if indent > 0 { common = common.min(indent); }
+            if indent > 0 {
+                common = common.min(indent);
+            }
         }
-        if common == usize::MAX { common = 0; }
+        if common == usize::MAX {
+            common = 0;
+        }
     }
     let mut out = String::with_capacity(input.len());
     for (body, terminator) in &lines {
         let dedented: String;
         let body = if common > 0 {
-            let remove = body.chars().take_while(|c| is_h_space(*c)).count().min(common);
+            let remove = body
+                .chars()
+                .take_while(|c| is_h_space(*c))
+                .count()
+                .min(common);
             dedented = body.chars().skip(remove).collect();
             dedented.as_str()
         } else {
@@ -166,83 +243,212 @@ pub struct Item {
 impl Item {
     /// Shared by the desktop card and the original uTools main-push list.
     pub fn summary(&self) -> String {
-        if self.kind=="image" { return self.remark.clone(); }
-        if self.remark.is_empty() { return self.content.chars().take(200).collect(); }
-        format!("{}\n\n{}",self.remark,self.content.chars().take(200).collect::<String>())
+        if self.kind == "image" {
+            return self.remark.clone();
+        }
+        if self.remark.is_empty() {
+            return self.content.chars().take(200).collect();
+        }
+        format!(
+            "{}\n\n{}",
+            self.remark,
+            self.content.chars().take(200).collect::<String>()
+        )
     }
-    pub fn duplicate(&self,other:&Self)->bool { self.kind==other.kind && (if self.kind=="image" {self.image_digest==other.image_digest} else {self.content.trim()==other.content.trim()}) }
+    pub fn duplicate(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && (if self.kind == "image" {
+                self.image_digest == other.image_digest
+            } else {
+                self.content.trim() == other.content.trim()
+            })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Tag { pub code: String, pub name: String, pub explain: String, pub icon: String, pub rev: String }
+pub struct Tag {
+    pub code: String,
+    pub name: String,
+    pub explain: String,
+    pub icon: String,
+    pub rev: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Usage { pub item_id: String, pub count: i64, pub use_at_ms: i64, pub rev: String }
+pub struct Usage {
+    pub item_id: String,
+    pub count: i64,
+    pub use_at_ms: i64,
+    pub rev: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Attachment { pub digest: String, pub mime: String, pub bytes: u64, pub sha256: String, pub rev: String }
+pub struct Attachment {
+    pub digest: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub rev: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Pin { pub tag_code: String, pub item_ids: Vec<String> }
+pub struct Pin {
+    pub tag_code: String,
+    pub item_ids: Vec<String>,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Counts {
-    pub items: usize, pub text: usize, pub images: usize, pub with_remark: usize, pub with_tags: usize,
-    pub tag_links: usize, pub tags: usize, pub tags_used: usize, pub usage: usize, pub attachments: usize,
-    pub referenced_attachments: usize, pub pins: usize, pub deleted_items: usize, pub deleted_tags: usize,
+    pub items: usize,
+    pub text: usize,
+    pub images: usize,
+    pub with_remark: usize,
+    pub with_tags: usize,
+    pub tag_links: usize,
+    pub tags: usize,
+    pub tags_used: usize,
+    pub usage: usize,
+    pub attachments: usize,
+    pub referenced_attachments: usize,
+    pub pins: usize,
+    pub deleted_items: usize,
+    pub deleted_tags: usize,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
-    pub schema: i64, pub exported_at: i64, pub items: Vec<Item>, pub tags: Vec<Tag>, pub usage: Vec<Usage>,
-    pub attachments: Vec<Attachment>, pub pins: Vec<Pin>, pub deleted_items: Vec<String>, pub deleted_tags: Vec<String>,
+    pub schema: i64,
+    pub exported_at: i64,
+    pub items: Vec<Item>,
+    pub tags: Vec<Tag>,
+    pub usage: Vec<Usage>,
+    pub attachments: Vec<Attachment>,
+    pub pins: Vec<Pin>,
+    pub deleted_items: Vec<String>,
+    pub deleted_tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct RawBackup {
-    #[serde(rename="formatVersion")] format_version: i64,
-    #[serde(rename="format")] format: String,
-    #[serde(default)] tags: Vec<RawTag>,
-    #[serde(default)] items: Vec<RawItem>,
-    #[serde(default)] usage: Vec<RawUsage>,
-    #[serde(default)] attachments: Vec<RawAttachment>,
-    #[serde(default)] deleted: RawDeleted,
+    #[serde(rename = "formatVersion")]
+    format_version: i64,
+    #[serde(rename = "format")]
+    format: String,
+    #[serde(default)]
+    tags: Vec<RawTag>,
+    #[serde(default)]
+    items: Vec<RawItem>,
+    #[serde(default)]
+    usage: Vec<RawUsage>,
+    #[serde(default)]
+    attachments: Vec<RawAttachment>,
+    #[serde(default)]
+    deleted: RawDeleted,
 }
 #[derive(Deserialize)]
-struct RawTag { code: String, name: String, explain: Option<String>, icon: Option<String>, rev: Option<String> }
+struct RawTag {
+    code: String,
+    name: String,
+    explain: Option<String>,
+    icon: Option<String>,
+    rev: Option<String>,
+}
 #[derive(Deserialize)]
 struct RawItem {
-    id: String, #[serde(rename="type")] kind: Option<String>, content: Option<String>, remark: Option<String>,
-    #[serde(rename="contentType")] content_type: Option<String>, #[serde(rename="codeLang")] code_lang: Option<String>,
-    #[serde(rename="createdMs")] created_ms: Option<i64>, rev: Option<String>, tags: Option<Vec<RawItemTag>>, image: Option<RawImageRef>,
+    id: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    content: Option<String>,
+    remark: Option<String>,
+    #[serde(rename = "contentType")]
+    content_type: Option<String>,
+    #[serde(rename = "codeLang")]
+    code_lang: Option<String>,
+    #[serde(rename = "createdMs")]
+    created_ms: Option<i64>,
+    rev: Option<String>,
+    tags: Option<Vec<RawItemTag>>,
+    image: Option<RawImageRef>,
 }
 #[derive(Deserialize)]
-struct RawItemTag { code: String }
+struct RawItemTag {
+    code: String,
+}
 #[derive(Deserialize)]
-struct RawImageRef { digest: String, #[serde(rename="contentType")] content_type: Option<String> }
+struct RawImageRef {
+    digest: String,
+    #[serde(rename = "contentType")]
+    content_type: Option<String>,
+}
 #[derive(Deserialize)]
-struct RawUsage { #[serde(rename="itemId")] item_id: String, count: i64, #[serde(rename="useAtMs")] use_at_ms: i64, rev: Option<String> }
+struct RawUsage {
+    #[serde(rename = "itemId")]
+    item_id: String,
+    count: i64,
+    #[serde(rename = "useAtMs")]
+    use_at_ms: i64,
+    rev: Option<String>,
+}
 #[derive(Deserialize)]
-struct RawAttachment { digest: String, #[serde(rename="contentType")] content_type: Option<String>, length: Option<i64>, #[serde(rename="file")] file: Option<String>, sha256: Option<String> }
+struct RawAttachment {
+    digest: String,
+    #[serde(rename = "contentType")]
+    content_type: Option<String>,
+    length: Option<i64>,
+    #[serde(rename = "file")]
+    file: Option<String>,
+    sha256: Option<String>,
+}
 #[derive(Deserialize, Default)]
-struct RawDeleted { #[serde(rename="collectionTombstones")] items: Option<Vec<RawDeletedDoc>>, #[serde(rename="tagTombstones")] tags: Option<Vec<RawDeletedDoc>> }
+struct RawDeleted {
+    #[serde(rename = "collectionTombstones")]
+    items: Option<Vec<RawDeletedDoc>>,
+    #[serde(rename = "tagTombstones")]
+    tags: Option<Vec<RawDeletedDoc>>,
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RawDeletedDoc { Text(String), Obj { id: Option<String>, #[serde(rename="_id")] underscore_id: Option<String> } }
-impl RawDeletedDoc { fn id(self) -> Option<String> { match self { Self::Text(s) => Some(s), Self::Obj { id, underscore_id } => id.or(underscore_id) } } }
+enum RawDeletedDoc {
+    Text(String),
+    Obj {
+        id: Option<String>,
+        #[serde(rename = "_id")]
+        underscore_id: Option<String>,
+    },
+}
+impl RawDeletedDoc {
+    fn id(self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Obj { id, underscore_id } => id.or(underscore_id),
+        }
+    }
+}
 
 #[cfg(feature = "rusqlite")]
-fn valid_mime(mime: &str) -> bool { matches!(mime, "image/png"|"image/jpeg"|"image/jpg") }
+fn valid_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/jpg")
+}
 
 /// Resolves an attachment path from the backup JSON and proves it stays inside
 /// the backup directory (symlinks included) before anything is read.
 #[cfg(feature = "rusqlite")]
 fn image_inside(root: &Path, relative: &str) -> Result<PathBuf> {
     let relative_path = Path::new(relative);
-    if relative_path.as_os_str().is_empty() { bail!("附件路径为空"); }
+    if relative_path.as_os_str().is_empty() {
+        bail!("附件路径为空");
+    }
     if relative_path.is_absolute()
-        || relative_path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        || relative_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
     {
         bail!("附件路径越过备份目录");
     }
     let file = root.join(relative_path);
-    let canonical = file.canonicalize().with_context(|| format!("无法读取附件 {}", relative_path.display()))?;
-    if !canonical.starts_with(root) { bail!("附件解析到备份目录外"); }
-    if !canonical.is_file() { bail!("附件不是普通文件 {}", relative_path.display()); }
+    let canonical = file
+        .canonicalize()
+        .with_context(|| format!("无法读取附件 {}", relative_path.display()))?;
+    if !canonical.starts_with(root) {
+        bail!("附件解析到备份目录外");
+    }
+    if !canonical.is_file() {
+        bail!("附件不是普通文件 {}", relative_path.display());
+    }
     Ok(canonical)
 }
 
@@ -251,26 +457,54 @@ fn image_inside(root: &Path, relative: &str) -> Result<PathBuf> {
 #[cfg(feature = "rusqlite")]
 fn decode_digest(digest: &str) -> Result<String> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let encoded = digest.strip_prefix("md5-").ok_or_else(|| anyhow!("附件摘要类型无效"))?;
-    if encoded.len() != 24 || !encoded.ends_with("==") { bail!("附件摘要长度无效"); }
+    let encoded = digest
+        .strip_prefix("md5-")
+        .ok_or_else(|| anyhow!("附件摘要类型无效"))?;
+    if encoded.len() != 24 || !encoded.ends_with("==") {
+        bail!("附件摘要长度无效");
+    }
     let mut bytes = Vec::with_capacity(16);
     let raw = encoded.as_bytes();
     for i in (0..20).step_by(4) {
         let mut v = [0u32; 4];
         for j in 0..4 {
-            v[j] = TABLE.iter().position(|x| *x == raw[i + j]).map(|x| x as u32).ok_or_else(|| anyhow!("附件摘要编码无效"))?;
+            v[j] = TABLE
+                .iter()
+                .position(|x| *x == raw[i + j])
+                .map(|x| x as u32)
+                .ok_or_else(|| anyhow!("附件摘要编码无效"))?;
         }
-        let n = (v[0]<<18)|(v[1]<<12)|(v[2]<<6)|v[3];
-        bytes.extend_from_slice(&[(n>>16) as u8,(n>>8) as u8,n as u8]);
+        let n = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3];
+        bytes.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
     }
     // Last group: two alphabet characters + "==" => one final byte.
-    let last = (TABLE.iter().position(|x|*x==raw[20]).ok_or_else(||anyhow!("附件摘要编码无效"))? as u32) << 2 | (TABLE.iter().position(|x|*x==raw[21]).ok_or_else(||anyhow!("附件摘要编码无效"))? as u32 >> 4);
+    let last = (TABLE
+        .iter()
+        .position(|x| *x == raw[20])
+        .ok_or_else(|| anyhow!("附件摘要编码无效"))? as u32)
+        << 2
+        | (TABLE
+            .iter()
+            .position(|x| *x == raw[21])
+            .ok_or_else(|| anyhow!("附件摘要编码无效"))? as u32
+            >> 4);
     bytes.push(last as u8);
-    if bytes.len()!=16 { bail!("附件摘要无效"); }
+    if bytes.len() != 16 {
+        bail!("附件摘要无效");
+    }
     Ok(hex(&bytes))
 }
 #[cfg(feature = "rusqlite")]
-fn unique_insert<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, value: T, what: &str) -> Result<()> { if !set.insert(value) { bail!("备份中有重复{what}"); } Ok(()) }
+fn unique_insert<T: Eq + std::hash::Hash>(
+    set: &mut HashSet<T>,
+    value: T,
+    what: &str,
+) -> Result<()> {
+    if !set.insert(value) {
+        bail!("备份中有重复{what}");
+    }
+    Ok(())
+}
 /// Tombstones are a set of deleted ids, so repeats are merged instead of
 /// turning the whole import into a primary-key error.
 #[cfg(feature = "rusqlite")]
@@ -278,42 +512,70 @@ fn tombstone_ids(list: Option<Vec<RawDeletedDoc>>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for doc in list.unwrap_or_default() {
-        if let Some(id) = doc.id() { if !id.is_empty() && seen.insert(id.clone()) { out.push(id); } }
+        if let Some(id) = doc.id() {
+            if !id.is_empty() && seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
     }
     out
 }
 #[cfg(feature = "rusqlite")]
 fn bump_rev(rev: &str) -> String {
     let base = rev.split('+').next().unwrap_or("");
-    if base.is_empty() { "1-local".to_string() } else { format!("{base}+local") }
+    if base.is_empty() {
+        "1-local".to_string()
+    } else {
+        format!("{base}+local")
+    }
 }
 
 /// Imports the KuaiTie-readable backup, validating references and attachment
 /// integrity before touching the database. No source file is ever modified.
 #[cfg(feature = "rusqlite")]
-pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> { read_backup_parts(json).map(|(snap, _)| snap) }
+pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> {
+    read_backup_parts(json).map(|(snap, _)| snap)
+}
 
 /// Parses and validates a backup exactly once. The returned blob paths are the
 /// canonicalized files that were just validated, so the import can never read a
 /// different file than the one it verified.
 #[cfg(feature = "rusqlite")]
 fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)> {
-    let parent = json.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let root = parent.canonicalize().with_context(|| format!("无法定位备份目录 {}", parent.display()))?;
+    let parent = json
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let root = parent
+        .canonicalize()
+        .with_context(|| format!("无法定位备份目录 {}", parent.display()))?;
     let bytes = fs::read(json).with_context(|| format!("无法读取 {}", json.display()))?;
-    let raw: RawBackup = serde_json::from_slice(&bytes).context("不是有效的 KuaiTie/uTools 备份 JSON")?;
-    if raw.format != BACKUP_FORMAT || raw.format_version != BACKUP_VERSION { bail!("仅支持 KuaiTie/uTools 备份格式 1"); }
+    let raw: RawBackup =
+        serde_json::from_slice(&bytes).context("不是有效的 KuaiTie/uTools 备份 JSON")?;
+    if raw.format != BACKUP_FORMAT || raw.format_version != BACKUP_VERSION {
+        bail!("仅支持 KuaiTie/uTools 备份格式 1");
+    }
 
     let mut tag_codes = HashSet::new();
     let mut tag_names = HashSet::new();
     let mut tags = Vec::with_capacity(raw.tags.len());
     for t in raw.tags {
         let name = t.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 60 { bail!("标签名称长度无效"); }
-        if t.code.trim().is_empty() || t.code.chars().count() > 256 { bail!("标签代码长度无效"); }
+        if name.is_empty() || name.chars().count() > 60 {
+            bail!("标签名称长度无效");
+        }
+        if t.code.trim().is_empty() || t.code.chars().count() > 256 {
+            bail!("标签代码长度无效");
+        }
         unique_insert(&mut tag_codes, t.code.clone(), "标签代码")?;
         unique_insert(&mut tag_names, name.clone(), "标签名称")?;
-        tags.push(Tag { code: t.code, name, explain: t.explain.unwrap_or_default(), icon: t.icon.unwrap_or_default(), rev: t.rev.unwrap_or_default() });
+        tags.push(Tag {
+            code: t.code,
+            name,
+            explain: t.explain.unwrap_or_default(),
+            icon: t.icon.unwrap_or_default(),
+            rev: t.rev.unwrap_or_default(),
+        });
     }
 
     // Blobs are content addressed: identical bytes always share one SHA-256, so
@@ -326,34 +588,56 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     for a in raw.attachments {
         let legacy_id = decode_digest(&a.digest)?;
         let mime = a.content_type.ok_or_else(|| anyhow!("附件缺少类型"))?;
-        if !valid_mime(&mime) { bail!("不支持的图片类型 {mime}"); }
+        if !valid_mime(&mime) {
+            bail!("不支持的图片类型 {mime}");
+        }
         let declared = a.length.ok_or_else(|| anyhow!("附件缺少长度"))?;
-        if declared <= 0 || declared as u64 > MAX_IMAGE_BYTES { bail!("图片附件大小无效"); }
+        if declared <= 0 || declared as u64 > MAX_IMAGE_BYTES {
+            bail!("图片附件大小无效");
+        }
         let relative = a.file.as_deref().ok_or_else(|| anyhow!("附件缺少路径"))?;
         let file = image_inside(&root, relative)?;
         // Check the size on disk before reading, so a hostile path can never
         // make the importer allocate an unbounded buffer.
-        let on_disk = fs::metadata(&file).with_context(|| format!("无法读取附件 {}", file.display()))?.len();
-        if on_disk == 0 || on_disk > MAX_IMAGE_BYTES || on_disk != declared as u64 { bail!("图片附件长度不一致"); }
+        let on_disk = fs::metadata(&file)
+            .with_context(|| format!("无法读取附件 {}", file.display()))?
+            .len();
+        if on_disk == 0 || on_disk > MAX_IMAGE_BYTES || on_disk != declared as u64 {
+            bail!("图片附件长度不一致");
+        }
         let data = fs::read(&file).with_context(|| format!("无法读取附件 {}", file.display()))?;
-        if data.len() as u64 != declared as u64 { bail!("图片附件长度不一致"); }
+        if data.len() as u64 != declared as u64 {
+            bail!("图片附件长度不一致");
+        }
         let digest = sha256(&data);
         if let Some(expected) = &a.sha256 {
-            if !expected.eq_ignore_ascii_case(&digest) { bail!("图片附件 SHA-256 不一致"); }
+            if !expected.eq_ignore_ascii_case(&digest) {
+                bail!("图片附件 SHA-256 不一致");
+            }
         }
         match known.get(&digest) {
             Some((known_mime, known_len)) => {
-                if *known_mime != mime || *known_len != data.len() as u64 { bail!("同一附件内容出现类型或长度不一致的记录"); }
+                if *known_mime != mime || *known_len != data.len() as u64 {
+                    bail!("同一附件内容出现类型或长度不一致的记录");
+                }
             }
             None => {
                 known.insert(digest.clone(), (mime.clone(), data.len() as u64));
                 files.insert(digest.clone(), file);
-                attachments.push(Attachment { digest: digest.clone(), mime: mime.clone(), bytes: data.len() as u64, sha256: digest.clone(), rev: String::new() });
+                attachments.push(Attachment {
+                    digest: digest.clone(),
+                    mime: mime.clone(),
+                    bytes: data.len() as u64,
+                    sha256: digest.clone(),
+                    rev: String::new(),
+                });
             }
         }
         for key in [a.digest.clone(), legacy_id, digest.clone()] {
             if let Some(previous) = alias.insert(key.clone(), digest.clone()) {
-                if previous != digest { bail!("备份中的附件摘要 {key} 指向了不同内容"); }
+                if previous != digest {
+                    bail!("备份中的附件摘要 {key} 指向了不同内容");
+                }
             }
         }
     }
@@ -362,43 +646,108 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     let mut bodies = HashSet::new();
     let mut items = Vec::with_capacity(raw.items.len());
     for i in raw.items {
-        if i.id.is_empty() || i.id.chars().count() > 256 { bail!("条目 ID 长度无效"); }
+        if i.id.is_empty() || i.id.chars().count() > 256 {
+            bail!("条目 ID 长度无效");
+        }
         unique_insert(&mut ids, i.id.clone(), "条目 ID")?;
         let created_ms = i.created_ms.ok_or_else(|| anyhow!("条目缺少创建时间"))?;
         let mut links: Vec<String> = Vec::new();
         let mut link_set = HashSet::new();
         for link in i.tags.unwrap_or_default() {
-            if !tag_codes.contains(&link.code) { bail!("条目引用不存在的标签 {}", link.code); }
-            if link_set.insert(link.code.clone()) { links.push(link.code); }
+            if !tag_codes.contains(&link.code) {
+                bail!("条目引用不存在的标签 {}", link.code);
+            }
+            if link_set.insert(link.code.clone()) {
+                links.push(link.code);
+            }
         }
         let remark = i.remark.unwrap_or_default().trim().to_string();
         let content = i.content.unwrap_or_default();
         if i.kind.as_deref() == Some("image") {
             let reference = i.image.ok_or_else(|| anyhow!("图片条目缺少附件引用"))?;
-            let digest = alias.get(&reference.digest).cloned().ok_or_else(|| anyhow!("图片条目引用不存在的附件 {}", reference.digest))?;
-            let (mime, len) = known.get(&digest).cloned().ok_or_else(|| anyhow!("图片条目引用不存在的附件"))?;
+            let digest = alias
+                .get(&reference.digest)
+                .cloned()
+                .ok_or_else(|| anyhow!("图片条目引用不存在的附件 {}", reference.digest))?;
+            let (mime, len) = known
+                .get(&digest)
+                .cloned()
+                .ok_or_else(|| anyhow!("图片条目引用不存在的附件"))?;
             if let Some(declared) = reference.content_type {
-                if !declared.is_empty() && declared != mime { bail!("图片条目类型与附件不一致：{}", i.id); }
+                if !declared.is_empty() && declared != mime {
+                    bail!("图片条目类型与附件不一致：{}", i.id);
+                }
             }
-            items.push(Item { id: i.id, kind: "image".into(), content, remark, content_type: String::new(), code_lang: String::new(), created_ms, rev: i.rev.unwrap_or_default(), tags: links, image_digest: digest, image_mime: mime, image_bytes: len, use_count: 0, last_used_ms: 0 });
+            items.push(Item {
+                id: i.id,
+                kind: "image".into(),
+                content,
+                remark,
+                content_type: String::new(),
+                code_lang: String::new(),
+                created_ms,
+                rev: i.rev.unwrap_or_default(),
+                tags: links,
+                image_digest: digest,
+                image_mime: mime,
+                image_bytes: len,
+                use_count: 0,
+                last_used_ms: 0,
+            });
         } else {
             let body = content.trim();
-            if body.is_empty() { bail!("文本条目内容为空：{}", i.id); }
-            if !bodies.insert(body.to_string()) { bail!("备份中有重复正文：{}", i.id); }
-            items.push(Item { id: i.id, kind: "text".into(), content, remark, content_type: i.content_type.unwrap_or_default(), code_lang: i.code_lang.unwrap_or_default(), created_ms, rev: i.rev.unwrap_or_default(), tags: links, image_digest: String::new(), image_mime: String::new(), image_bytes: 0, use_count: 0, last_used_ms: 0 });
+            if body.is_empty() {
+                bail!("文本条目内容为空：{}", i.id);
+            }
+            if !bodies.insert(body.to_string()) {
+                bail!("备份中有重复正文：{}", i.id);
+            }
+            items.push(Item {
+                id: i.id,
+                kind: "text".into(),
+                content,
+                remark,
+                content_type: i.content_type.unwrap_or_default(),
+                code_lang: i.code_lang.unwrap_or_default(),
+                created_ms,
+                rev: i.rev.unwrap_or_default(),
+                tags: links,
+                image_digest: String::new(),
+                image_mime: String::new(),
+                image_bytes: 0,
+                use_count: 0,
+                last_used_ms: 0,
+            });
         }
     }
 
     let mut usage = Vec::with_capacity(raw.usage.len());
     let mut used: HashMap<String, (i64, i64)> = HashMap::new();
     for u in raw.usage {
-        if !ids.contains(&u.item_id) { bail!("使用记录引用了无效条目 {}", u.item_id); }
-        if u.count < 0 { bail!("使用次数无效"); }
-        if used.insert(u.item_id.clone(), (u.count, u.use_at_ms)).is_some() { bail!("使用记录重复引用同一条目"); }
-        usage.push(Usage { item_id: u.item_id, count: u.count, use_at_ms: u.use_at_ms, rev: u.rev.unwrap_or_default() });
+        if !ids.contains(&u.item_id) {
+            bail!("使用记录引用了无效条目 {}", u.item_id);
+        }
+        if u.count < 0 {
+            bail!("使用次数无效");
+        }
+        if used
+            .insert(u.item_id.clone(), (u.count, u.use_at_ms))
+            .is_some()
+        {
+            bail!("使用记录重复引用同一条目");
+        }
+        usage.push(Usage {
+            item_id: u.item_id,
+            count: u.count,
+            use_at_ms: u.use_at_ms,
+            rev: u.rev.unwrap_or_default(),
+        });
     }
     for item in &mut items {
-        if let Some((count, at)) = used.get(&item.id) { item.use_count = *count; item.last_used_ms = *at; }
+        if let Some((count, at)) = used.get(&item.id) {
+            item.use_count = *count;
+            item.last_used_ms = *at;
+        }
     }
 
     let deleted_items = tombstone_ids(raw.deleted.items);
@@ -407,22 +756,36 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     // keeping it would leak a deleted note into the list, dropping it would lose
     // data silently, so the backup is refused instead.
     for d in &deleted_items {
-        if ids.contains(d) { bail!("条目 {d} 同时出现在删除墓碑和存活列表"); }
+        if ids.contains(d) {
+            bail!("条目 {d} 同时出现在删除墓碑和存活列表");
+        }
     }
     let live_codes: HashSet<String> = tags.iter().map(|t| t.code.clone()).collect();
     for d in &deleted_tags {
-        if live_codes.contains(d) { bail!("标签 {d} 同时出现在删除墓碑和存活列表"); }
+        if live_codes.contains(d) {
+            bail!("标签 {d} 同时出现在删除墓碑和存活列表");
+        }
     }
 
     let snapshot = Snapshot {
-        schema: SCHEMA_VERSION, exported_at: now_ms(), items, tags, usage, attachments,
-        pins: Vec::new(), deleted_items, deleted_tags,
+        schema: SCHEMA_VERSION,
+        exported_at: now_ms(),
+        items,
+        tags,
+        usage,
+        attachments,
+        pins: Vec::new(),
+        deleted_items,
+        deleted_tags,
     };
     Ok((snapshot, files))
 }
 
 #[derive(Debug)]
-pub struct ImportReport { pub counts: Counts, pub warnings: Vec<String> }
+pub struct ImportReport {
+    pub counts: Counts,
+    pub warnings: Vec<String>,
+}
 
 /// All mutations run inside one of these. At the outermost level it is a real
 /// `BEGIN IMMEDIATE` so writers serialise; inside an already open transaction it
@@ -430,13 +793,27 @@ pub struct ImportReport { pub counts: Counts, pub warnings: Vec<String> }
 /// "cannot start a transaction within a transaction" and never loses the outer
 /// transaction. Dropping without `commit()` rolls back.
 #[cfg(feature = "rusqlite")]
-struct Tx<'a> { conn: &'a Connection, name: &'static str, top_level: bool, done: bool }
+struct Tx<'a> {
+    conn: &'a Connection,
+    name: &'static str,
+    top_level: bool,
+    done: bool,
+}
 #[cfg(feature = "rusqlite")]
 impl<'a> Tx<'a> {
     fn begin(conn: &'a Connection, name: &'static str) -> Result<Self> {
         let top_level = conn.is_autocommit();
-        if top_level { conn.execute_batch("BEGIN IMMEDIATE")?; } else { conn.execute_batch(&format!("SAVEPOINT {name}"))?; }
-        Ok(Self { conn, name, top_level, done: false })
+        if top_level {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        } else {
+            conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+        }
+        Ok(Self {
+            conn,
+            name,
+            top_level,
+            done: false,
+        })
     }
     fn commit(mut self) -> Result<()> {
         self.done = true;
@@ -447,21 +824,29 @@ impl<'a> Tx<'a> {
         }
         Ok(())
     }
-    fn connection(&self) -> &'a Connection { self.conn }
+    fn connection(&self) -> &'a Connection {
+        self.conn
+    }
 }
 #[cfg(feature = "rusqlite")]
 impl std::ops::Deref for Tx<'_> {
     type Target = Connection;
-    fn deref(&self) -> &Connection { self.conn }
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
 }
 #[cfg(feature = "rusqlite")]
 impl Drop for Tx<'_> {
     fn drop(&mut self) {
-        if self.done { return; }
+        if self.done {
+            return;
+        }
         if self.top_level {
             let _ = self.conn.execute_batch("ROLLBACK");
         } else {
-            let _ = self.conn.execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name));
+            let _ = self
+                .conn
+                .execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name));
         }
     }
 }
@@ -471,37 +856,78 @@ impl Drop for Tx<'_> {
 /// rollback path so both always agree.
 #[cfg(feature = "rusqlite")]
 fn write_snapshot(conn: &Connection, snap: &Snapshot) -> Result<()> {
-    for table in WIPE_TABLES { conn.execute(&format!("DELETE FROM {table}"), [])?; }
+    for table in WIPE_TABLES {
+        conn.execute(&format!("DELETE FROM {table}"), [])?;
+    }
     for a in &snap.attachments {
-        conn.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,?)", params![a.digest, a.mime, a.bytes as i64, a.sha256, a.rev])?;
+        conn.execute(
+            "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,?)",
+            params![a.digest, a.mime, a.bytes as i64, a.sha256, a.rev],
+        )?;
     }
     for t in &snap.tags {
-        conn.execute("INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)", params![t.code, t.name, t.explain, t.icon, t.rev])?;
+        conn.execute(
+            "INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)",
+            params![t.code, t.name, t.explain, t.icon, t.rev],
+        )?;
     }
     for i in &snap.items {
-        let digest = if i.image_digest.is_empty() { None } else { Some(i.image_digest.as_str()) };
+        let digest = if i.image_digest.is_empty() {
+            None
+        } else {
+            Some(i.image_digest.as_str())
+        };
         conn.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![i.id, i.kind, i.content, i.remark, i.content_type, i.code_lang, i.created_ms, i.rev, digest, i.image_mime, i.image_bytes as i64])?;
         for (rank, tag) in i.tags.iter().enumerate() {
-            conn.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![i.id, tag, rank as i64])?;
+            conn.execute(
+                "INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                params![i.id, tag, rank as i64],
+            )?;
         }
-        conn.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)", params![i.id, i.content, i.remark])?;
+        conn.execute(
+            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
+            params![i.id, i.content, i.remark],
+        )?;
     }
     for u in &snap.usage {
-        conn.execute("INSERT INTO usage_log(item_id,count,use_at_ms,rev) VALUES(?,?,?,?)", params![u.item_id, u.count, u.use_at_ms, u.rev])?;
+        conn.execute(
+            "INSERT INTO usage_log(item_id,count,use_at_ms,rev) VALUES(?,?,?,?)",
+            params![u.item_id, u.count, u.use_at_ms, u.rev],
+        )?;
     }
-    for d in &snap.deleted_items { conn.execute("INSERT OR IGNORE INTO deleted_items(id) VALUES(?)", params![d])?; }
-    for d in &snap.deleted_tags { conn.execute("INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)", params![d])?; }
+    for d in &snap.deleted_items {
+        conn.execute(
+            "INSERT OR IGNORE INTO deleted_items(id) VALUES(?)",
+            params![d],
+        )?;
+    }
+    for d in &snap.deleted_tags {
+        conn.execute(
+            "INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)",
+            params![d],
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(feature = "rusqlite")]
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     Ok(Item {
-        id: row.get(0)?, kind: row.get(1)?, content: row.get(2)?, remark: row.get(3)?,
-        content_type: row.get(4)?, code_lang: row.get(5)?, created_ms: row.get(6)?, rev: row.get(7)?,
-        image_digest: row.get(8)?, image_mime: row.get(9)?, image_bytes: row.get::<_, i64>(10)? as u64,
-        tags: Vec::new(), use_count: row.get(11)?, last_used_ms: row.get(12)?,
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        content: row.get(2)?,
+        remark: row.get(3)?,
+        content_type: row.get(4)?,
+        code_lang: row.get(5)?,
+        created_ms: row.get(6)?,
+        rev: row.get(7)?,
+        image_digest: row.get(8)?,
+        image_mime: row.get(9)?,
+        image_bytes: row.get::<_, i64>(10)? as u64,
+        tags: Vec::new(),
+        use_count: row.get(11)?,
+        last_used_ms: row.get(12)?,
     })
 }
 
@@ -515,12 +941,18 @@ fn unique_temp_root() -> PathBuf {
 }
 
 #[cfg(feature = "rusqlite")]
-pub struct Engine { conn: Connection, root: PathBuf, ephemeral: bool }
+pub struct Engine {
+    conn: Connection,
+    root: PathBuf,
+    ephemeral: bool,
+}
 
 #[cfg(feature = "rusqlite")]
 impl Drop for Engine {
     fn drop(&mut self) {
-        if self.ephemeral { let _ = fs::remove_dir_all(&self.root); }
+        if self.ephemeral {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -529,12 +961,23 @@ impl Engine {
     /// Opens the local database, creating schema on first use.
     pub fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(parent) = parent { fs::create_dir_all(parent).with_context(|| format!("无法创建数据目录 {}", parent.display()))?; }
-        let root = parent.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建数据目录 {}", parent.display()))?;
+        }
+        let root = parent
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let conn = Connection::open(path).context("打开 KuaiTie 数据库失败")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        let mut engine = Self { conn, root, ephemeral: false };
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        )?;
+        let mut engine = Self {
+            conn,
+            root,
+            ephemeral: false,
+        };
         engine.migrate()?;
         Ok(engine)
     }
@@ -544,22 +987,38 @@ impl Engine {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        let mut engine = Self { conn, root, ephemeral: true };
+        let mut engine = Self {
+            conn,
+            root,
+            ephemeral: true,
+        };
         engine.migrate()?;
         Ok(engine)
     }
     fn migrate(&mut self) -> Result<()> {
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > SCHEMA_VERSION { bail!("数据库版本比 KuaiTie 新"); }
-        if version == 0 { self.conn.execute_batch(include_str!("schema.sql"))?; }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            bail!("数据库版本比 KuaiTie 新");
+        }
+        if version == 0 {
+            self.conn.execute_batch(include_str!("schema.sql"))?;
+        }
         // v1 declared `image_digest` NOT NULL with `''` for text notes, which the
         // attachments foreign key refuses. Repair any database that still carries
         // that shape, including one left behind by an interrupted first start.
-        if self.items_digest_is_not_null()? { self.rebuild_items_nullable()?; }
+        if self.items_digest_is_not_null()? {
+            self.rebuild_items_nullable()?;
+        }
         self.set_version()?;
         Ok(())
     }
-    fn set_version(&self) -> Result<()> { self.conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?; Ok(()) }
+    fn set_version(&self) -> Result<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+        Ok(())
+    }
     fn items_digest_is_not_null(&self) -> Result<bool> {
         let not_null: i64 = self.conn.query_row(
             "SELECT COALESCE((SELECT \"notnull\" FROM pragma_table_info('items') WHERE name='image_digest'), 0)",
@@ -587,25 +1046,56 @@ impl Engine {
                 SELECT id,kind,content,remark,content_type,code_lang,created_ms,rev,NULLIF(image_digest,''),image_mime,image_bytes FROM items")?;
             tx.execute_batch("DROP TABLE items")?;
             tx.execute_batch("ALTER TABLE items_v2 RENAME TO items")?;
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_ms DESC,id)")?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_ms DESC,id)",
+            )?;
             tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_image ON items(image_digest)")?;
-            let bad: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-            if bad != 0 { bail!("迁移后外键校验失败"); }
+            let bad: i64 =
+                tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+            if bad != 0 {
+                bail!("迁移后外键校验失败");
+            }
             tx.commit()
         })();
         self.conn.execute_batch("PRAGMA foreign_keys=ON")?;
         result
     }
-    pub fn is_empty(&self) -> Result<bool> { Ok(self.conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM items)", [], |r| r.get::<_, bool>(0))?) }
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM items)", [], |r| {
+                r.get::<_, bool>(0)
+            })?)
+    }
     pub fn integrity_check(&self) -> Result<()> {
-        let status: String = self.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if status != "ok" { bail!("SQLite 完整性检查失败：{status}"); }
+        let status: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if status != "ok" {
+            bail!("SQLite 完整性检查失败：{status}");
+        }
         let orphan_images: i64 = self.conn.query_row("SELECT COUNT(*) FROM items i WHERE i.kind='image' AND (i.image_digest IS NULL OR NOT EXISTS(SELECT 1 FROM attachments a WHERE a.digest=i.image_digest))", [], |r| r.get(0))?;
-        if orphan_images != 0 { bail!("发现 {orphan_images} 条缺少附件的图片记录"); }
-        let stray_digest: i64 = self.conn.query_row("SELECT COUNT(*) FROM items WHERE kind='text' AND image_digest IS NOT NULL", [], |r| r.get(0))?;
-        if stray_digest != 0 { bail!("发现 {stray_digest} 条文本记录仍然带着附件引用"); }
-        let broken: i64 = self.conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-        if broken != 0 { bail!("数据库外键校验失败"); }
+        if orphan_images != 0 {
+            bail!("发现 {orphan_images} 条缺少附件的图片记录");
+        }
+        let stray_digest: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE kind='text' AND image_digest IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if stray_digest != 0 {
+            bail!("发现 {stray_digest} 条文本记录仍然带着附件引用");
+        }
+        let broken: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+        if broken != 0 {
+            bail!("数据库外键校验失败");
+        }
         Ok(())
     }
     pub fn counts(&self) -> Result<Counts> {
@@ -626,15 +1116,34 @@ impl Engine {
             deleted_tags: self.num("SELECT COUNT(*) FROM deleted_tags")? as usize,
         })
     }
-    fn num(&self, sql: &str) -> Result<i64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) }
-    fn attachment_file(&self, digest: &str) -> PathBuf { self.root.join("attachments").join(digest) }
+    fn num(&self, sql: &str) -> Result<i64> {
+        Ok(self.conn.query_row(sql, [], |r| r.get(0))?)
+    }
+    fn attachment_file(&self, digest: &str) -> PathBuf {
+        self.root.join("attachments").join(digest)
+    }
     fn attachment_exists(&self, digest: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM attachments WHERE digest=?)", params![digest], |r| r.get::<_, bool>(0))?)
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachments WHERE digest=?)",
+            params![digest],
+            |r| r.get::<_, bool>(0),
+        )?)
     }
     pub fn attachment_bytes(&self, digest: &str) -> Result<Vec<u8>> {
-        let expected: String = self.conn.query_row("SELECT sha256 FROM attachments WHERE digest=?", params![digest], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("附件不存在"))?;
-        let bytes = fs::read(self.attachment_file(digest)).with_context(|| format!("附件文件缺失：{digest}"))?;
-        if sha256(&bytes) != expected { bail!("附件校验失败"); }
+        let expected: String = self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM attachments WHERE digest=?",
+                params![digest],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("附件不存在"))?;
+        let bytes = fs::read(self.attachment_file(digest))
+            .with_context(|| format!("附件文件缺失：{digest}"))?;
+        if sha256(&bytes) != expected {
+            bail!("附件校验失败");
+        }
         Ok(bytes)
     }
     pub fn import_file(&mut self, json: &Path) -> Result<ImportReport> {
@@ -644,20 +1153,31 @@ impl Engine {
     /// Replaces the whole database with a validated snapshot. Blobs are staged
     /// first, the SQL commit happens second and only then are the staged blobs
     /// published, so a failure at any step keeps the previous data usable.
-    fn replace_from(&self, snapshot: Snapshot, files: &HashMap<String, PathBuf>) -> Result<ImportReport> {
+    fn replace_from(
+        &self,
+        snapshot: Snapshot,
+        files: &HashMap<String, PathBuf>,
+    ) -> Result<ImportReport> {
         let previous = self.snapshot()?;
         let dir = self.root.join("attachments");
         fs::create_dir_all(&dir)?;
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut published: Vec<PathBuf> = Vec::new();
         for a in &snapshot.attachments {
-            let source = files.get(&a.digest).ok_or_else(|| anyhow!("缺少附件字节"))?;
-            let bytes = fs::read(source).with_context(|| format!("无法读取附件 {}", source.display()))?;
-            if bytes.len() as u64 != a.bytes || sha256(&bytes) != a.sha256 { bail!("导入过程中附件校验失败"); }
+            let source = files
+                .get(&a.digest)
+                .ok_or_else(|| anyhow!("缺少附件字节"))?;
+            let bytes =
+                fs::read(source).with_context(|| format!("无法读取附件 {}", source.display()))?;
+            if bytes.len() as u64 != a.bytes || sha256(&bytes) != a.sha256 {
+                bail!("导入过程中附件校验失败");
+            }
             let dest = self.attachment_file(&a.digest);
             if dest.exists() {
                 let existing = fs::read(&dest)?;
-                if sha256(&existing) != a.sha256 { bail!("已有附件与备份摘要不一致，停止导入并保留原数据"); }
+                if sha256(&existing) != a.sha256 {
+                    bail!("已有附件与备份摘要不一致，停止导入并保留原数据");
+                }
             } else {
                 let temp = dir.join(format!("{}.importing", a.digest));
                 fs::write(&temp, &bytes)?;
@@ -666,29 +1186,49 @@ impl Engine {
         }
         let imported = self.import_rows(&snapshot);
         if let Err(err) = imported {
-            for (temp, _) in &staged { let _ = fs::remove_file(temp); }
+            for (temp, _) in &staged {
+                let _ = fs::remove_file(temp);
+            }
             return Err(err);
         }
         for (temp, dest) in &staged {
             if let Err(err) = fs::rename(temp, dest) {
-                for done in &published { let _ = fs::remove_file(done); }
-                for (temp, _) in &staged { let _ = fs::remove_file(temp); }
+                for done in &published {
+                    let _ = fs::remove_file(done);
+                }
+                for (temp, _) in &staged {
+                    let _ = fs::remove_file(temp);
+                }
                 let rollback = self.restore_snapshot(&previous);
-                return Err(anyhow!("发布附件失败：{err}；回滚{}", if rollback.is_ok() { "成功" } else { "未完成，请使用导入前备份" }));
+                return Err(anyhow!(
+                    "发布附件失败：{err}；回滚{}",
+                    if rollback.is_ok() {
+                        "成功"
+                    } else {
+                        "未完成，请使用导入前备份"
+                    }
+                ));
             }
             published.push(dest.clone());
         }
-        let referenced: HashSet<&str> = snapshot.items.iter()
+        let referenced: HashSet<&str> = snapshot
+            .items
+            .iter()
             .filter(|i| i.kind == "image" && !i.image_digest.is_empty())
             .map(|i| i.image_digest.as_str())
             .collect();
         let unreferenced = snapshot.attachments.len().saturating_sub(referenced.len());
         let mut warnings = Vec::new();
-        if unreferenced > 0 { warnings.push(format!("保留了 {unreferenced} 个未被条目引用的原始附件")); }
+        if unreferenced > 0 {
+            warnings.push(format!("保留了 {unreferenced} 个未被条目引用的原始附件"));
+        }
         if !snapshot.deleted_items.is_empty() || !snapshot.deleted_tags.is_empty() {
             warnings.push("原备份的删除墓碑已保留在独立历史表里，不作为存活条目展示".into());
         }
-        Ok(ImportReport { counts: self.counts()?, warnings })
+        Ok(ImportReport {
+            counts: self.counts()?,
+            warnings,
+        })
     }
     fn import_rows(&self, snapshot: &Snapshot) -> Result<()> {
         let tx = Tx::begin(&self.conn, "kuaite_import")?;
@@ -704,27 +1244,94 @@ impl Engine {
 
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut item_stmt = self.conn.prepare("SELECT i.id,i.kind,i.content,i.remark,i.content_type,i.code_lang,i.created_ms,i.rev,COALESCE(i.image_digest,''),i.image_mime,i.image_bytes,COALESCE(u.count,0),COALESCE(u.use_at_ms,0) FROM items i LEFT JOIN usage_log u ON u.item_id=i.id ORDER BY i.created_ms DESC,i.id ASC")?;
-        let mut items: Vec<Item> = item_stmt.query_map([], row_to_item)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut tag_stmt = self.conn.prepare("SELECT item_id,tag_code FROM item_tags ORDER BY item_id,rank")?;
-        let links: Vec<(String, String)> = tag_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items: Vec<Item> = item_stmt
+            .query_map([], row_to_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut tag_stmt = self
+            .conn
+            .prepare("SELECT item_id,tag_code FROM item_tags ORDER BY item_id,rank")?;
+        let links: Vec<(String, String)> = tag_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut by_item: HashMap<String, Vec<String>> = HashMap::new();
-        for (item_id, tag_code) in links { by_item.entry(item_id).or_default().push(tag_code); }
-        for item in &mut items { item.tags = by_item.remove(&item.id).unwrap_or_default(); }
-        let tags = self.conn.prepare("SELECT code,name,explain,icon,rev FROM tags ORDER BY name")?
-            .query_map([], |r| Ok(Tag { code: r.get(0)?, name: r.get(1)?, explain: r.get(2)?, icon: r.get(3)?, rev: r.get(4)? }))?
+        for (item_id, tag_code) in links {
+            by_item.entry(item_id).or_default().push(tag_code);
+        }
+        for item in &mut items {
+            item.tags = by_item.remove(&item.id).unwrap_or_default();
+        }
+        let tags = self
+            .conn
+            .prepare("SELECT code,name,explain,icon,rev FROM tags ORDER BY name")?
+            .query_map([], |r| {
+                Ok(Tag {
+                    code: r.get(0)?,
+                    name: r.get(1)?,
+                    explain: r.get(2)?,
+                    icon: r.get(3)?,
+                    rev: r.get(4)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let usage = self.conn.prepare("SELECT item_id,count,use_at_ms,rev FROM usage_log ORDER BY use_at_ms DESC")?
-            .query_map([], |r| Ok(Usage { item_id: r.get(0)?, count: r.get(1)?, use_at_ms: r.get(2)?, rev: r.get(3)? }))?
+        let usage = self
+            .conn
+            .prepare("SELECT item_id,count,use_at_ms,rev FROM usage_log ORDER BY use_at_ms DESC")?
+            .query_map([], |r| {
+                Ok(Usage {
+                    item_id: r.get(0)?,
+                    count: r.get(1)?,
+                    use_at_ms: r.get(2)?,
+                    rev: r.get(3)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let attachments = self.conn.prepare("SELECT digest,mime,bytes,sha256,rev FROM attachments ORDER BY digest")?
-            .query_map([], |r| Ok(Attachment { digest: r.get(0)?, mime: r.get(1)?, bytes: r.get::<_, i64>(2)? as u64, sha256: r.get(3)?, rev: r.get(4)? }))?
+        let attachments = self
+            .conn
+            .prepare("SELECT digest,mime,bytes,sha256,rev FROM attachments ORDER BY digest")?
+            .query_map([], |r| {
+                Ok(Attachment {
+                    digest: r.get(0)?,
+                    mime: r.get(1)?,
+                    bytes: r.get::<_, i64>(2)? as u64,
+                    sha256: r.get(3)?,
+                    rev: r.get(4)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut pin_stmt = self.conn.prepare("SELECT tag_code,item_ids FROM tag_pins")?;
-        let pin_rows: Vec<(String, String)> = pin_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let pins: Vec<Pin> = pin_rows.into_iter().map(|(tag_code, item_ids)| Pin { tag_code, item_ids: split_pin(&item_ids) }).collect();
-        let deleted_items: Vec<String> = self.conn.prepare("SELECT id FROM deleted_items ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let deleted_tags: Vec<String> = self.conn.prepare("SELECT id FROM deleted_tags ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Snapshot { schema: SCHEMA_VERSION, exported_at: now_ms(), items, tags, usage, attachments, pins, deleted_items, deleted_tags })
+        let mut pin_stmt = self
+            .conn
+            .prepare("SELECT tag_code,item_ids FROM tag_pins")?;
+        let pin_rows: Vec<(String, String)> = pin_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let pins: Vec<Pin> = pin_rows
+            .into_iter()
+            .map(|(tag_code, item_ids)| Pin {
+                tag_code,
+                item_ids: split_pin(&item_ids),
+            })
+            .collect();
+        let deleted_items: Vec<String> = self
+            .conn
+            .prepare("SELECT id FROM deleted_items ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let deleted_tags: Vec<String> = self
+            .conn
+            .prepare("SELECT id FROM deleted_tags ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Snapshot {
+            schema: SCHEMA_VERSION,
+            exported_at: now_ms(),
+            items,
+            tags,
+            usage,
+            attachments,
+            pins,
+            deleted_items,
+            deleted_tags,
+        })
     }
     pub fn export_json(&self, path: &Path) -> Result<()> {
         let temp = path.with_extension("kuaite-exporting");
@@ -733,8 +1340,13 @@ impl Engine {
         Ok(())
     }
     pub fn export_sqlite(&self, path: &Path) -> Result<()> {
-        if path.exists() { bail!("导出目标已存在，请选择新文件名"); }
-        self.conn.execute("VACUUM INTO ?1", params![path.to_string_lossy().to_string()])?;
+        if path.exists() {
+            bail!("导出目标已存在，请选择新文件名");
+        }
+        self.conn.execute(
+            "VACUUM INTO ?1",
+            params![path.to_string_lossy().to_string()],
+        )?;
         Ok(())
     }
     pub fn get_item(&self, id: &str) -> Result<Option<Item>> {
@@ -743,9 +1355,13 @@ impl Engine {
             let mut rows = item_stmt.query_map(params![id], row_to_item)?;
             rows.next().transpose()?
         };
-        let Some(mut item) = found else { return Ok(None) };
+        let Some(mut item) = found else {
+            return Ok(None);
+        };
         let tags = {
-            let mut tag_stmt = self.conn.prepare("SELECT tag_code FROM item_tags WHERE item_id=? ORDER BY rank")?;
+            let mut tag_stmt = self
+                .conn
+                .prepare("SELECT tag_code FROM item_tags WHERE item_id=? ORDER BY rank")?;
             let rows: Vec<String> = tag_stmt
                 .query_map(params![id], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -755,8 +1371,13 @@ impl Engine {
         Ok(Some(item))
     }
     fn item_brief(&self, id: &str) -> Result<Option<(String, String)>> {
-        Ok(self.conn
-            .query_row("SELECT kind,COALESCE(image_digest,'') FROM items WHERE id=?", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT kind,COALESCE(image_digest,'') FROM items WHERE id=?",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
             .optional()?)
     }
     /// Duplicate detection for text notes. The probe is already Rust-trimmed and
@@ -779,28 +1400,50 @@ impl Engine {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn pin_ids(&self, tag: &str) -> Result<Vec<String>> {
-        let stored: Option<String> = self.conn.query_row("SELECT item_ids FROM tag_pins WHERE tag_code=?", params![tag], |r| r.get(0)).optional()?;
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT item_ids FROM tag_pins WHERE tag_code=?",
+                params![tag],
+                |r| r.get(0),
+            )
+            .optional()?;
         Ok(split_pin(&stored.unwrap_or_default()))
     }
     /// Pinned ids follow the list order the caller sends. Ids that no longer
     /// exist are dropped so a pin list can never dangle.
     pub fn set_pins(&self, tag: &str, ids: &[String]) -> Result<()> {
-        if tag.is_empty() || tag == "empty" { bail!("请选择标签"); }
+        if tag.is_empty() || tag == "empty" {
+            bail!("请选择标签");
+        }
         let mut seen = HashSet::new();
         let mut kept: Vec<String> = Vec::new();
         for id in ids {
-            if !seen.insert(id.as_str()) { continue; }
-            if self.item_brief(id)?.is_some() { kept.push(id.clone()); }
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if self.item_brief(id)?.is_some() {
+                kept.push(id.clone());
+            }
         }
         if kept.is_empty() {
-            self.conn.execute("DELETE FROM tag_pins WHERE tag_code=?", params![tag])?;
+            self.conn
+                .execute("DELETE FROM tag_pins WHERE tag_code=?", params![tag])?;
             return Ok(());
         }
-        if !self.tag_exists(tag)? { bail!("标签不存在"); }
+        if !self.tag_exists(tag)? {
+            bail!("标签不存在");
+        }
         self.conn.execute("INSERT INTO tag_pins(tag_code,item_ids) VALUES(?,?) ON CONFLICT(tag_code) DO UPDATE SET item_ids=excluded.item_ids", params![tag, kept.join("\u{1f}")])?;
         Ok(())
     }
-    fn tag_exists(&self, code: &str) -> Result<bool> { Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE code=?)", params![code], |r| r.get::<_, bool>(0))?) }
+    fn tag_exists(&self, code: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE code=?)",
+            params![code],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
     /// Search is performed on a consistent snapshot so a 16k+ note library and
     /// multi-term queries cannot disagree with the visible list. Every term must
     /// match content or remark, case-insensitively for ASCII; images match their
@@ -808,57 +1451,109 @@ impl Engine {
     /// order, then the most recently used or created notes.
     pub fn query(&self, q: &str, tag: &str, limit: usize) -> Result<Vec<Item>> {
         let mut items = self.snapshot()?.items;
-        let pins = if tag.is_empty() || tag == "empty" { Vec::new() } else { self.pin_ids(tag)? };
+        let pins = if tag.is_empty() || tag == "empty" {
+            Vec::new()
+        } else {
+            self.pin_ids(tag)?
+        };
         let terms: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
         items.retain(|item| {
             if tag == "empty" {
-                if !item.tags.is_empty() { return false; }
+                if !item.tags.is_empty() {
+                    return false;
+                }
             } else if !tag.is_empty() && !item.tags.iter().any(|code| code.as_str() == tag) {
                 return false;
             }
-            let haystack = if item.kind == "image" { item.remark.to_lowercase() } else { format!("{}\n{}", item.content, item.remark).to_lowercase() };
+            let haystack = if item.kind == "image" {
+                item.remark.to_lowercase()
+            } else {
+                format!("{}\n{}", item.content, item.remark).to_lowercase()
+            };
             terms.iter().all(|term| haystack.contains(term))
         });
-        let rank = |id: &str| pins.iter().position(|pinned| pinned.as_str() == id).unwrap_or(usize::MAX);
+        let rank = |id: &str| {
+            pins.iter()
+                .position(|pinned| pinned.as_str() == id)
+                .unwrap_or(usize::MAX)
+        };
         let recency = |item: &Item| item.last_used_ms.max(item.created_ms);
-        items.sort_by(|a, b| rank(&a.id).cmp(&rank(&b.id)).then_with(|| recency(b).cmp(&recency(a))).then_with(|| a.id.cmp(&b.id)));
+        items.sort_by(|a, b| {
+            rank(&a.id)
+                .cmp(&rank(&b.id))
+                .then_with(|| recency(b).cmp(&recency(a)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items.truncate(limit);
         Ok(items)
     }
     /// Add a text note. Callers normally pass `normalize_capture` output.
-    pub fn add_text(&self, content: &str, remark: &str, tags: &[String], code_lang: &str) -> Result<Item> {
+    pub fn add_text(
+        &self,
+        content: &str,
+        remark: &str,
+        tags: &[String],
+        code_lang: &str,
+    ) -> Result<Item> {
         let trimmed = content.trim();
-        if trimmed.is_empty() { bail!("内容为空"); }
-        if self.text_exists(trimmed, None)? { bail!("相同内容记录已存在！"); }
+        if trimmed.is_empty() {
+            bail!("内容为空");
+        }
+        if self.text_exists(trimmed, None)? {
+            bail!("相同内容记录已存在！");
+        }
         self.validate_tags(tags)?;
         let remark = remark.trim();
         let content_type = if code_lang.is_empty() { "" } else { "code" };
         let ms = now_ms();
         let mut id = format!("collection/collect/{ms}");
-        while self.item_brief(&id)?.is_some() { id.push('x'); }
+        while self.item_brief(&id)?.is_some() {
+            id.push('x');
+        }
         let tx = Tx::begin(&self.conn, "kuaite_add_text")?;
         tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'text',?,?,?,?,?,'1-local',NULL,'',0)",
             params![id, content, remark, content_type, code_lang, ms])?;
         for (rank, tag) in tags.iter().enumerate() {
-            tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![id, tag, rank as i64])?;
+            tx.execute(
+                "INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                params![id, tag, rank as i64],
+            )?;
         }
-        tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)", params![id, content, remark])?;
+        tx.execute(
+            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
+            params![id, content, remark],
+        )?;
         tx.commit()?;
         self.get_item(&id)?.ok_or_else(|| anyhow!("新增记录丢失"))
     }
     fn validate_tags(&self, tags: &[String]) -> Result<()> {
         let mut seen = HashSet::new();
         for tag in tags {
-            if !seen.insert(tag.as_str()) { bail!("标签重复"); }
-            if !self.tag_exists(tag)? { bail!("标签不存在"); }
+            if !seen.insert(tag.as_str()) {
+                bail!("标签重复");
+            }
+            if !self.tag_exists(tag)? {
+                bail!("标签不存在");
+            }
         }
         Ok(())
     }
-    pub fn update_item(&self, id: &str, content: &str, remark: &str, tags: &[String], code_lang: &str) -> Result<Item> {
+    pub fn update_item(
+        &self,
+        id: &str,
+        content: &str,
+        remark: &str,
+        tags: &[String],
+        code_lang: &str,
+    ) -> Result<Item> {
         let old = self.get_item(id)?.ok_or_else(|| anyhow!("记录不存在"))?;
         let trimmed = content.trim();
-        if trimmed.is_empty() { bail!("内容为空"); }
-        if self.text_exists(trimmed, Some(id))? { bail!("相同内容记录已存在！"); }
+        if trimmed.is_empty() {
+            bail!("内容为空");
+        }
+        if self.text_exists(trimmed, Some(id))? {
+            bail!("相同内容记录已存在！");
+        }
         self.validate_tags(tags)?;
         let remark = remark.trim();
         let content_type = if code_lang.is_empty() { "" } else { "code" };
@@ -868,38 +1563,74 @@ impl Engine {
             params![content, remark, content_type, code_lang, rev, id])?;
         let mut drop_digest: Option<String> = None;
         if old.kind == "image" && !old.image_digest.is_empty() {
-            let shared: i64 = tx.query_row("SELECT COUNT(*) FROM items WHERE image_digest=?", params![old.image_digest], |r| r.get(0))?;
+            let shared: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM items WHERE image_digest=?",
+                params![old.image_digest],
+                |r| r.get(0),
+            )?;
             if shared == 0 {
-                tx.execute("DELETE FROM attachments WHERE digest=?", params![old.image_digest])?;
+                tx.execute(
+                    "DELETE FROM attachments WHERE digest=?",
+                    params![old.image_digest],
+                )?;
                 drop_digest = Some(old.image_digest.clone());
             }
         }
         tx.execute("DELETE FROM item_tags WHERE item_id=?", params![id])?;
         for (rank, tag) in tags.iter().enumerate() {
-            tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![id, tag, rank as i64])?;
+            tx.execute(
+                "INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                params![id, tag, rank as i64],
+            )?;
         }
         tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
-        tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)", params![id, content, remark])?;
+        tx.execute(
+            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
+            params![id, content, remark],
+        )?;
         tx.commit()?;
-        if let Some(digest) = drop_digest { let _ = fs::remove_file(self.attachment_file(&digest)); }
+        if let Some(digest) = drop_digest {
+            let _ = fs::remove_file(self.attachment_file(&digest));
+        }
         self.get_item(id)?.ok_or_else(|| anyhow!("编辑记录丢失"))
     }
     /// Convert a text note to an image or replace its image. The new blob is
     /// written only once the bytes are known, and removed again if the SQL side
     /// fails, so a failed edit never leaves an orphan file behind.
-    pub fn update_image_item(&self, id: &str, bytes: &[u8], mime: &str, remark: &str, tags: &[String]) -> Result<Item> {
+    pub fn update_image_item(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        mime: &str,
+        remark: &str,
+        tags: &[String],
+    ) -> Result<Item> {
         let old = self.get_item(id)?.ok_or_else(|| anyhow!("记录不存在"))?;
-        if !valid_mime(mime) { bail!("只支持 png、jpg 图片文件"); }
-        if bytes.is_empty() { bail!("图片数据为空"); }
-        if bytes.len() as u64 > MAX_IMAGE_BYTES { bail!("图片大小超过 10 M"); }
-        if mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { bail!("PNG 图片数据无效"); }
-        if mime != "image/png" && !bytes.starts_with(&[0xff, 0xd8, 0xff]) { bail!("JPEG 图片数据无效"); }
+        if !valid_mime(mime) {
+            bail!("只支持 png、jpg 图片文件");
+        }
+        if bytes.is_empty() {
+            bail!("图片数据为空");
+        }
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            bail!("图片大小超过 10 M");
+        }
+        if mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            bail!("PNG 图片数据无效");
+        }
+        if mime != "image/png" && !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            bail!("JPEG 图片数据无效");
+        }
         let remark = remark.trim();
-        if tags.is_empty() && remark.is_empty() { bail!("需要标签或备注，以便搜索记录的图片"); }
+        if tags.is_empty() && remark.is_empty() {
+            bail!("需要标签或备注，以便搜索记录的图片");
+        }
         self.validate_tags(tags)?;
         let digest = sha256(bytes);
         let same = old.kind == "image" && old.image_digest == digest;
-        if !same && self.attachment_exists(&digest)? { bail!("相同图片记录已存在！"); }
+        if !same && self.attachment_exists(&digest)? {
+            bail!("相同图片记录已存在！");
+        }
         let mut new_blob: Option<PathBuf> = None;
         if !same {
             fs::create_dir_all(self.root.join("attachments"))?;
@@ -913,7 +1644,9 @@ impl Engine {
         let tx = match Tx::begin(&self.conn, "kuaite_update_image") {
             Ok(tx) => tx,
             Err(err) => {
-                if let Some(path) = new_blob.take() { let _ = fs::remove_file(path); }
+                if let Some(path) = new_blob.take() {
+                    let _ = fs::remove_file(path);
+                }
                 return Err(err);
             }
         };
@@ -927,14 +1660,27 @@ impl Engine {
                 params![remark, rev, digest, mime, bytes.len() as i64, id])?;
             tx.execute("DELETE FROM item_tags WHERE item_id=?", params![id])?;
             for (rank, tag) in tags.iter().enumerate() {
-                tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![id, tag, rank as i64])?;
+                tx.execute(
+                    "INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                    params![id, tag, rank as i64],
+                )?;
             }
             tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
-            tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)", params![id, remark])?;
+            tx.execute(
+                "INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)",
+                params![id, remark],
+            )?;
             if old.kind == "image" && !same && !old.image_digest.is_empty() {
-                let shared: i64 = tx.query_row("SELECT COUNT(*) FROM items WHERE image_digest=?", params![old.image_digest], |r| r.get(0))?;
+                let shared: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM items WHERE image_digest=?",
+                    params![old.image_digest],
+                    |r| r.get(0),
+                )?;
                 if shared == 0 {
-                    tx.execute("DELETE FROM attachments WHERE digest=?", params![old.image_digest])?;
+                    tx.execute(
+                        "DELETE FROM attachments WHERE digest=?",
+                        params![old.image_digest],
+                    )?;
                     drop_digest = Some(old.image_digest.clone());
                 }
             }
@@ -942,34 +1688,54 @@ impl Engine {
         })();
         if let Err(err) = result {
             drop(tx);
-            if let Some(path) = new_blob.take() { let _ = fs::remove_file(path); }
+            if let Some(path) = new_blob.take() {
+                let _ = fs::remove_file(path);
+            }
             return Err(err);
         }
         tx.commit()?;
-        if let Some(digest) = drop_digest { let _ = fs::remove_file(self.attachment_file(&digest)); }
+        if let Some(digest) = drop_digest {
+            let _ = fs::remove_file(self.attachment_file(&digest));
+        }
         self.get_item(id)?.ok_or_else(|| anyhow!("编辑记录丢失"))
     }
     /// Deletes notes, keeps tombstones, drops now unused blobs and rewrites the
     /// pin lists once from the pre-delete state so deleting several notes at a
     /// time can never resurrect an id.
     pub fn delete_items(&self, ids: &[String]) -> Result<usize> {
-        let pin_rows: Vec<(String, String)> = self.conn.prepare("SELECT tag_code,item_ids FROM tag_pins")?
+        let pin_rows: Vec<(String, String)> = self
+            .conn
+            .prepare("SELECT tag_code,item_ids FROM tag_pins")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let pins: Vec<(String, Vec<String>)> = pin_rows.into_iter().map(|(code, ids)| (code, split_pin(&ids))).collect();
+        let pins: Vec<(String, Vec<String>)> = pin_rows
+            .into_iter()
+            .map(|(code, ids)| (code, split_pin(&ids)))
+            .collect();
         let tx = Tx::begin(&self.conn, "kuaite_delete_items")?;
         let mut removed: HashSet<String> = HashSet::new();
         let mut removed_attachments: Vec<String> = Vec::new();
         let mut count = 0usize;
         for id in ids {
-            if removed.contains(id.as_str()) { continue; }
-            let Some((kind, digest)) = self.item_brief(id)? else { continue; };
+            if removed.contains(id.as_str()) {
+                continue;
+            }
+            let Some((kind, digest)) = self.item_brief(id)? else {
+                continue;
+            };
             tx.execute("DELETE FROM items WHERE id=?", params![id])?;
             tx.execute("DELETE FROM usage_log WHERE item_id=?", params![id])?;
             tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
-            tx.execute("INSERT OR IGNORE INTO deleted_items(id) VALUES(?)", params![id])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_items(id) VALUES(?)",
+                params![id],
+            )?;
             if kind == "image" && !digest.is_empty() {
-                let shared: i64 = tx.query_row("SELECT COUNT(*) FROM items WHERE image_digest=?", params![digest], |r| r.get(0))?;
+                let shared: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM items WHERE image_digest=?",
+                    params![digest],
+                    |r| r.get(0),
+                )?;
                 if shared == 0 {
                     tx.execute("DELETE FROM attachments WHERE digest=?", params![digest])?;
                     removed_attachments.push(digest);
@@ -979,30 +1745,62 @@ impl Engine {
             count += 1;
         }
         for (code, pinned) in &pins {
-            let kept: Vec<&str> = pinned.iter().filter(|id| !removed.contains(id.as_str())).map(|id| id.as_str()).collect();
-            if kept.len() == pinned.len() { continue; }
+            let kept: Vec<&str> = pinned
+                .iter()
+                .filter(|id| !removed.contains(id.as_str()))
+                .map(|id| id.as_str())
+                .collect();
+            if kept.len() == pinned.len() {
+                continue;
+            }
             if kept.is_empty() {
                 tx.execute("DELETE FROM tag_pins WHERE tag_code=?", params![code])?;
             } else {
-                tx.execute("UPDATE tag_pins SET item_ids=? WHERE tag_code=?", params![kept.join("\u{1f}"), code])?;
+                tx.execute(
+                    "UPDATE tag_pins SET item_ids=? WHERE tag_code=?",
+                    params![kept.join("\u{1f}"), code],
+                )?;
             }
         }
         tx.commit()?;
-        for digest in removed_attachments { let _ = fs::remove_file(self.attachment_file(&digest)); }
+        for digest in removed_attachments {
+            let _ = fs::remove_file(self.attachment_file(&digest));
+        }
         Ok(count)
     }
     pub fn add_tag(&self, name: &str) -> Result<Tag> {
         let name = name.trim();
         self.validate_tag_name(name)?;
-        if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE name=?)", params![name], |r| r.get::<_, bool>(0))? { bail!("已存在相同标签!"); }
-        let tag = Tag { code: legacy_tag_code(name), name: name.to_string(), explain: "标签".into(), icon: "tag.png".into(), rev: "1-local".into() };
-        if self.tag_exists(&tag.code)? { bail!("标签代码冲突"); }
-        self.conn.execute("INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)", params![tag.code, tag.name, tag.explain, tag.icon, tag.rev])?;
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE name=?)",
+            params![name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bail!("已存在相同标签!");
+        }
+        let tag = Tag {
+            code: legacy_tag_code(name),
+            name: name.to_string(),
+            explain: "标签".into(),
+            icon: "tag.png".into(),
+            rev: "1-local".into(),
+        };
+        if self.tag_exists(&tag.code)? {
+            bail!("标签代码冲突");
+        }
+        self.conn.execute(
+            "INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)",
+            params![tag.code, tag.name, tag.explain, tag.icon, tag.rev],
+        )?;
         Ok(tag)
     }
     fn validate_tag_name(&self, name: &str) -> Result<()> {
-        if name.is_empty() { bail!("标签为空"); }
-        if name.chars().count() > 60 { bail!("标签长度不能超过 60"); }
+        if name.is_empty() {
+            bail!("标签为空");
+        }
+        if name.chars().count() > 60 {
+            bail!("标签长度不能超过 60");
+        }
         Ok(())
     }
     /// Renaming creates the new code (MD5 of the new name) and moves the links
@@ -1010,30 +1808,69 @@ impl Engine {
     pub fn rename_tag(&self, old: &str, name: &str) -> Result<Tag> {
         let name = name.trim();
         self.validate_tag_name(name)?;
-        let before: String = self.conn.query_row("SELECT name FROM tags WHERE code=?", params![old], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("标签不存在"))?;
+        let before: String = self
+            .conn
+            .query_row("SELECT name FROM tags WHERE code=?", params![old], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| anyhow!("标签不存在"))?;
         if before == name {
-            return self.tags_with_counts()?.into_iter().find(|(t, _)| t.code == old).map(|(t, _)| t).ok_or_else(|| anyhow!("标签不存在"));
+            return self
+                .tags_with_counts()?
+                .into_iter()
+                .find(|(t, _)| t.code == old)
+                .map(|(t, _)| t)
+                .ok_or_else(|| anyhow!("标签不存在"));
         }
-        if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE name=?)", params![name], |r| r.get::<_, bool>(0))? { bail!("已存在相同标签!"); }
-        let tag = Tag { code: legacy_tag_code(name), name: name.to_string(), explain: "标签".into(), icon: "tag.png".into(), rev: "2-local".into() };
-        if self.tag_exists(&tag.code)? { bail!("标签代码冲突"); }
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE name=?)",
+            params![name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bail!("已存在相同标签!");
+        }
+        let tag = Tag {
+            code: legacy_tag_code(name),
+            name: name.to_string(),
+            explain: "标签".into(),
+            icon: "tag.png".into(),
+            rev: "2-local".into(),
+        };
+        if self.tag_exists(&tag.code)? {
+            bail!("标签代码冲突");
+        }
         let tx = Tx::begin(&self.conn, "kuaite_rename_tag")?;
         // ON UPDATE CASCADE already covers this; the explicit statements keep the
         // behaviour identical on older bundled SQLite builds.
-        tx.execute("INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)", params![tag.code, tag.name, tag.explain, tag.icon, tag.rev])?;
-        tx.execute("UPDATE item_tags SET tag_code=? WHERE tag_code=?", params![tag.code, old])?;
-        tx.execute("UPDATE tag_pins SET tag_code=? WHERE tag_code=?", params![tag.code, old])?;
+        tx.execute(
+            "INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)",
+            params![tag.code, tag.name, tag.explain, tag.icon, tag.rev],
+        )?;
+        tx.execute(
+            "UPDATE item_tags SET tag_code=? WHERE tag_code=?",
+            params![tag.code, old],
+        )?;
+        tx.execute(
+            "UPDATE tag_pins SET tag_code=? WHERE tag_code=?",
+            params![tag.code, old],
+        )?;
         tx.execute("DELETE FROM tags WHERE code=?", params![old])?;
         tx.commit()?;
         Ok(tag)
     }
     pub fn delete_tag(&self, code: &str) -> Result<()> {
-        if !self.tag_exists(code)? { bail!("标签不存在"); }
+        if !self.tag_exists(code)? {
+            bail!("标签不存在");
+        }
         let tx = Tx::begin(&self.conn, "kuaite_delete_tag")?;
         tx.execute("DELETE FROM item_tags WHERE tag_code=?", params![code])?;
         tx.execute("DELETE FROM tag_pins WHERE tag_code=?", params![code])?;
         tx.execute("DELETE FROM tags WHERE code=?", params![code])?;
-        tx.execute("INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)", params![format!("//feature/collection/{code}")])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)",
+            params![format!("//feature/collection/{code}")],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1042,17 +1879,28 @@ impl Engine {
         let tx = Tx::begin(&self.conn, "kuaite_batch_tags")?;
         let mut added = 0usize;
         for id in ids {
-            if self.item_brief(id)?.is_none() { bail!("记录不存在"); }
+            if self.item_brief(id)?.is_none() {
+                bail!("记录不存在");
+            }
             for tag in tags {
-                let rank: i64 = tx.query_row("SELECT COUNT(*) FROM item_tags WHERE item_id=?", params![id], |r| r.get(0))?;
-                added += tx.execute("INSERT OR IGNORE INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![id, tag, rank])?;
+                let rank: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM item_tags WHERE item_id=?",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                added += tx.execute(
+                    "INSERT OR IGNORE INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                    params![id, tag, rank],
+                )?;
             }
         }
         tx.commit()?;
         Ok(added)
     }
     pub fn record_use(&self, id: &str) -> Result<i64> {
-        if self.item_brief(id)?.is_none() { bail!("记录不存在"); }
+        if self.item_brief(id)?.is_none() {
+            bail!("记录不存在");
+        }
         let now = now_ms();
         self.conn.execute("INSERT INTO usage_log(item_id,count,use_at_ms,rev) VALUES(?,1,?,'local') ON CONFLICT(item_id) DO UPDATE SET count=count+1,use_at_ms=excluded.use_at_ms,rev='local'", params![id, now])?;
         Ok(now)
@@ -1060,27 +1908,58 @@ impl Engine {
     /// Adds a PNG/JPEG from disk. The caller's original file is never changed and
     /// is never read past the 10 MB limit.
     pub fn add_image(&self, file: &Path, remark: &str, tags: &[String]) -> Result<Item> {
-        let meta = fs::metadata(file).with_context(|| format!("无法读取图片 {}", file.display()))?;
-        if !meta.is_file() { bail!("不是图片文件 {}", file.display()); }
-        if meta.len() > MAX_IMAGE_BYTES { bail!("图片大小超过 10 M"); }
+        let meta =
+            fs::metadata(file).with_context(|| format!("无法读取图片 {}", file.display()))?;
+        if !meta.is_file() {
+            bail!("不是图片文件 {}", file.display());
+        }
+        if meta.len() > MAX_IMAGE_BYTES {
+            bail!("图片大小超过 10 M");
+        }
         let bytes = fs::read(file).with_context(|| format!("无法读取图片 {}", file.display()))?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES { bail!("图片大小超过 10 M"); }
-        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
-            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
-            else { bail!("只支持 png、jpg 图片文件"); };
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            bail!("图片大小超过 10 M");
+        }
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            "image/jpeg"
+        } else {
+            bail!("只支持 png、jpg 图片文件");
+        };
         self.add_image_bytes(&bytes, mime, remark, tags)
     }
-    pub fn add_image_bytes(&self, bytes: &[u8], mime: &str, remark: &str, tags: &[String]) -> Result<Item> {
-        if !valid_mime(mime) { bail!("只支持 png、jpg 图片文件"); }
-        if bytes.is_empty() { bail!("图片数据为空"); }
-        if bytes.len() as u64 > MAX_IMAGE_BYTES { bail!("图片大小超过 10 M"); }
-        if mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { bail!("PNG 图片数据无效"); }
-        if mime != "image/png" && !bytes.starts_with(&[0xff, 0xd8, 0xff]) { bail!("JPEG 图片数据无效"); }
+    pub fn add_image_bytes(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        remark: &str,
+        tags: &[String],
+    ) -> Result<Item> {
+        if !valid_mime(mime) {
+            bail!("只支持 png、jpg 图片文件");
+        }
+        if bytes.is_empty() {
+            bail!("图片数据为空");
+        }
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            bail!("图片大小超过 10 M");
+        }
+        if mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            bail!("PNG 图片数据无效");
+        }
+        if mime != "image/png" && !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            bail!("JPEG 图片数据无效");
+        }
         let remark = remark.trim();
-        if tags.is_empty() && remark.is_empty() { bail!("需要标签或备注，以便搜索记录的图片"); }
+        if tags.is_empty() && remark.is_empty() {
+            bail!("需要标签或备注，以便搜索记录的图片");
+        }
         self.validate_tags(tags)?;
         let digest = sha256(bytes);
-        if self.attachment_exists(&digest)? { bail!("相同图片记录已存在！"); }
+        if self.attachment_exists(&digest)? {
+            bail!("相同图片记录已存在！");
+        }
         fs::create_dir_all(self.root.join("attachments"))?;
         let path = self.attachment_file(&digest);
         let temp = path.with_extension("adding");
@@ -1088,19 +1967,33 @@ impl Engine {
         fs::rename(&temp, &path)?;
         let ms = now_ms();
         let mut id = format!("collection/collect/{ms}");
-        while self.item_brief(&id)?.is_some() { id.push('x'); }
+        while self.item_brief(&id)?.is_some() {
+            id.push('x');
+        }
         let tx = match Tx::begin(&self.conn, "kuaite_add_image") {
             Ok(tx) => tx,
-            Err(err) => { let _ = fs::remove_file(&path); return Err(err); }
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err);
+            }
         };
         let result = (|| -> Result<()> {
-            tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')", params![digest, mime, bytes.len() as i64, digest])?;
+            tx.execute(
+                "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
+                params![digest, mime, bytes.len() as i64, digest],
+            )?;
             tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'image','',?,'','',?,'1-local',?,?,?)",
                 params![id, remark, ms, digest, mime, bytes.len() as i64])?;
             for (rank, tag) in tags.iter().enumerate() {
-                tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)", params![id, tag, rank as i64])?;
+                tx.execute(
+                    "INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",
+                    params![id, tag, rank as i64],
+                )?;
             }
-            tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)", params![id, remark])?;
+            tx.execute(
+                "INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)",
+                params![id, remark],
+            )?;
             Ok(())
         })();
         if let Err(err) = result {
@@ -1115,96 +2008,179 @@ impl Engine {
 
 /// Pin lists are stored as `\u{1f}` separated item ids.
 #[cfg(feature = "rusqlite")]
-fn split_pin(stored: &str) -> Vec<String> { stored.split('\u{1f}').filter(|s| !s.is_empty()).map(str::to_string).collect() }
+fn split_pin(stored: &str) -> Vec<String> {
+    stored
+        .split('\u{1f}')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 #[cfg(all(test, feature = "rusqlite"))]
 mod tests {
     use super::*;
-    #[test] fn legacy_hash_known_vectors(){assert_eq!(legacy_tag_code("abc"),"900150983cd24fb0d6963f7d28e17f72");assert_eq!(legacy_tag_code("中文标签"),"0fa804714d7b4b828f0b118ce78cef5b");}
-    #[test] fn backup_b64(){assert_eq!(decode_digest("md5-BmqNPjcJXWVijL6TaC7USA==").unwrap(),"066a8d3e37095d65628cbe93682ed448");}
-    #[test] fn normalizer_matches_javascript_original(){
-        // Expected strings were produced by the original plugin regex
-        // in Node.js, not guessed from Rust trim/lines behavior.
-        assert_eq!(normalize_capture("  a \t\r\n  b  \r\n"),"a\r\nb\r\n");
-        assert_eq!(normalize_capture("  a  \n    b   \n"),"a\n  b\n");
-        assert_eq!(normalize_capture("  only  "),"only");
-        assert_eq!(normalize_capture("\tfirst\n\t\tsecond  \n"),"first\n\tsecond\n");
-        assert_eq!(normalize_capture("one\n\n two \n\n"),"one\n\n two\n\n");
-        assert_eq!(normalize_capture("  first\n\tsecond \r\n\r\n")," first\nsecond\r\n\r\n");
-        assert_eq!(normalize_capture("  \t a\r b \n c")," \t a\rb\nc");
-        assert_eq!(normalize_capture("  \n  x \n  "),"\nx\n");
-        assert_eq!(normalize_capture("\u{feff}  a  \u{3000}\n\u{00a0} b\u{00a0}\n")," a\nb\n");
-        assert_eq!(normalize_capture("   "),"");
-        assert_eq!(normalize_capture("\n\n"),"\n\n");
-        assert_eq!(normalize_capture("a\u{2028} b \u{2028}c\u{2029}d\t"),"a\u{2028} b \u{2028}c\u{2029}d");
-    }
-    #[test] fn crud_and_search(){
-        let e=Engine::open_in_memory().unwrap();
-        let a=e.add_tag("Rust 语言").unwrap(); let b=e.add_tag("数据库").unwrap();
-        let i=e.add_text("fn main() {}\r\n","例子", &[a.code.clone()], "rust").unwrap();
-        assert!(e.add_text(" fn main() {} ","", &[],"").is_err());
-        let found=e.query("MAIN","",100).unwrap();assert_eq!(found.len(),1);
-        assert!(e.query("fn zzz","",100).unwrap().is_empty());
-        assert!(e.query("main rust","",100).unwrap().is_empty());
-        assert_eq!(e.query("main 例子","",100).unwrap().len(),1);
-        assert_eq!(e.query("","empty",100).unwrap().len(),0);
-        e.set_pins(&a.code,&[i.id.clone()]).unwrap(); assert_eq!(e.pin_ids(&a.code).unwrap(),vec![i.id.clone()]);
-        let renamed=e.rename_tag(&a.code,"新名字").unwrap(); assert_eq!(e.pin_ids(&renamed.code).unwrap(),vec![i.id.clone()]);
-        assert!(e.record_use(&i.id).unwrap()>0);
-        let updated=e.update_item(&i.id,"new body","r",&[b.code.clone()],"").unwrap(); assert_eq!(updated.tags,vec![b.code.clone()]); assert_eq!(updated.use_count,1);
-        e.delete_tag(&b.code).unwrap(); assert_eq!(e.get_item(&i.id).unwrap().unwrap().tags.len(),0);
-        assert_eq!(e.delete_items(&[i.id.clone()]).unwrap(),1); assert!(e.get_item(&i.id).unwrap().is_none());
-        assert_eq!(e.counts().unwrap().pins,0);
-        assert_eq!(e.counts().unwrap().deleted_items,1);
-    }
-    #[test] fn image_round_trip_and_shared_blob(){
-        let dir=std::env::temp_dir().join(format!("kuaitie-test-{}",now_ms())); fs::create_dir_all(&dir).unwrap();
-        let e=Engine::open(&dir.join("k.db")).unwrap();
-        let t=e.add_tag("截图").unwrap();
-        let png=b"\x89PNG\r\n\x1a\nsynthetic-image";
-        let i=e.add_image_bytes(png,"image/png","", &[t.code.clone()]).unwrap();
-        assert_eq!(i.image_digest,sha256(png));
-        assert_eq!(e.attachment_bytes(&i.image_digest).unwrap(),png.to_vec());
-        assert!(e.add_image_bytes(png,"image/png","",&[]).is_err());
-        assert_eq!(e.counts().unwrap().referenced_attachments,1);
-        e.integrity_check().unwrap(); e.delete_items(&[i.id.clone()]).unwrap();
-        assert!(e.attachment_bytes(&i.image_digest).is_err());
-        e.integrity_check().unwrap();
-        drop(e); fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test] fn empty_engine_reports_zero_counts(){
-        let e=Engine::open_in_memory().unwrap();
-        let c=e.counts().unwrap();
-        assert_eq!(c.items,0);assert_eq!(c.with_tags,0);assert_eq!(c.tag_links,0);assert_eq!(c.attachments,0);
-        assert!(e.query("x","",10).unwrap().is_empty());
-        e.integrity_check().unwrap();
-    }
-    #[test] fn pins_sort_first_and_multi_delete_keeps_pin_lists(){
-        let e=Engine::open_in_memory().unwrap();
-        let t=e.add_tag("置顶").unwrap();
-        // Pins only apply to a tag view, which is how the UI uses them.
-        let a=e.add_text("置顶条目甲","",&[t.code.clone()],"").unwrap();
-        let b=e.add_text("普通条目乙","",&[t.code.clone()],"").unwrap();
-        let c=e.add_text("置顶条目丙","",&[t.code.clone()],"").unwrap();
-        e.set_pins(&t.code,&[a.id.clone(),c.id.clone()]).unwrap();
-        let rows=e.query("",&t.code,10).unwrap();
-        assert_eq!(rows.len(),3);
-        assert_eq!(rows[0].id,a.id);assert_eq!(rows[1].id,c.id);assert_eq!(rows[2].id,b.id);
-        assert_eq!(e.delete_items(&[a.id.clone(),c.id.clone()]).unwrap(),2);
-        assert!(e.pin_ids(&t.code).unwrap().is_empty());
-        assert_eq!(e.counts().unwrap().pins,0);
-        e.set_pins(&t.code,&[b.id.clone()]).unwrap();
-        assert_eq!(e.pin_ids(&t.code).unwrap(),vec![b.id.clone()]);
+    #[test]
+    fn legacy_hash_known_vectors() {
+        assert_eq!(legacy_tag_code("abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            legacy_tag_code("中文标签"),
+            "0fa804714d7b4b828f0b118ce78cef5b"
+        );
     }
     #[test]
-    fn json_import_roundtrip_preserves_references_and_unreferenced_blobs(){
-        let dir=std::env::temp_dir().join(format!("kuaite-import-test-{}",now_ms()));
-        let bdir=dir.join("backup");fs::create_dir_all(bdir.join("attachments")).unwrap();
-        let png1=b"\x89PNG\r\n\x1a\nfirst-synthetic-png";let png2=b"\x89PNG\r\n\x1a\nsecond-synthetic-png";
-        fs::write(bdir.join("attachments/a.png"),png1).unwrap();fs::write(bdir.join("attachments/b.png"),png2).unwrap();
-        let enc=|b:&[u8]| {let table=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";let mut out=String::from("md5-");for ch in b.chunks(3){let n=((ch[0] as u32)<<16)|((ch.get(1).copied().unwrap_or(0) as u32)<<8)|(ch.get(2).copied().unwrap_or(0) as u32);out.push(table[((n>>18)&63) as usize] as char);out.push(table[((n>>12)&63) as usize] as char);out.push(if ch.len()>1{table[((n>>6)&63) as usize] as char}else{'='});out.push(if ch.len()>2{table[(n&63) as usize] as char}else{'='});}out};
-        let d1=sha256(png1);let d2=sha256(png2);
-        let doc=serde_json::json!({
+    fn backup_b64() {
+        assert_eq!(
+            decode_digest("md5-BmqNPjcJXWVijL6TaC7USA==").unwrap(),
+            "066a8d3e37095d65628cbe93682ed448"
+        );
+    }
+    #[test]
+    fn normalizer_matches_javascript_original() {
+        // Expected strings were produced by the original plugin regex
+        // in Node.js, not guessed from Rust trim/lines behavior.
+        assert_eq!(normalize_capture("  a \t\r\n  b  \r\n"), "a\r\nb\r\n");
+        assert_eq!(normalize_capture("  a  \n    b   \n"), "a\n  b\n");
+        assert_eq!(normalize_capture("  only  "), "only");
+        assert_eq!(
+            normalize_capture("\tfirst\n\t\tsecond  \n"),
+            "first\n\tsecond\n"
+        );
+        assert_eq!(normalize_capture("one\n\n two \n\n"), "one\n\n two\n\n");
+        assert_eq!(
+            normalize_capture("  first\n\tsecond \r\n\r\n"),
+            " first\nsecond\r\n\r\n"
+        );
+        assert_eq!(normalize_capture("  \t a\r b \n c"), " \t a\rb\nc");
+        assert_eq!(normalize_capture("  \n  x \n  "), "\nx\n");
+        assert_eq!(
+            normalize_capture("\u{feff}  a  \u{3000}\n\u{00a0} b\u{00a0}\n"),
+            " a\nb\n"
+        );
+        assert_eq!(normalize_capture("   "), "");
+        assert_eq!(normalize_capture("\n\n"), "\n\n");
+        assert_eq!(
+            normalize_capture("a\u{2028} b \u{2028}c\u{2029}d\t"),
+            "a\u{2028} b \u{2028}c\u{2029}d"
+        );
+    }
+    #[test]
+    fn crud_and_search() {
+        let e = Engine::open_in_memory().unwrap();
+        let a = e.add_tag("Rust 语言").unwrap();
+        let b = e.add_tag("数据库").unwrap();
+        let i = e
+            .add_text("fn main() {}\r\n", "例子", &[a.code.clone()], "rust")
+            .unwrap();
+        assert!(e.add_text(" fn main() {} ", "", &[], "").is_err());
+        let found = e.query("MAIN", "", 100).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(e.query("fn zzz", "", 100).unwrap().is_empty());
+        assert!(e.query("main rust", "", 100).unwrap().is_empty());
+        assert_eq!(e.query("main 例子", "", 100).unwrap().len(), 1);
+        assert_eq!(e.query("", "empty", 100).unwrap().len(), 0);
+        e.set_pins(&a.code, &[i.id.clone()]).unwrap();
+        assert_eq!(e.pin_ids(&a.code).unwrap(), vec![i.id.clone()]);
+        let renamed = e.rename_tag(&a.code, "新名字").unwrap();
+        assert_eq!(e.pin_ids(&renamed.code).unwrap(), vec![i.id.clone()]);
+        assert!(e.record_use(&i.id).unwrap() > 0);
+        let updated = e
+            .update_item(&i.id, "new body", "r", &[b.code.clone()], "")
+            .unwrap();
+        assert_eq!(updated.tags, vec![b.code.clone()]);
+        assert_eq!(updated.use_count, 1);
+        e.delete_tag(&b.code).unwrap();
+        assert_eq!(e.get_item(&i.id).unwrap().unwrap().tags.len(), 0);
+        assert_eq!(e.delete_items(&[i.id.clone()]).unwrap(), 1);
+        assert!(e.get_item(&i.id).unwrap().is_none());
+        assert_eq!(e.counts().unwrap().pins, 0);
+        assert_eq!(e.counts().unwrap().deleted_items, 1);
+    }
+    #[test]
+    fn image_round_trip_and_shared_blob() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-test-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let e = Engine::open(&dir.join("k.db")).unwrap();
+        let t = e.add_tag("截图").unwrap();
+        let png = b"\x89PNG\r\n\x1a\nsynthetic-image";
+        let i = e
+            .add_image_bytes(png, "image/png", "", &[t.code.clone()])
+            .unwrap();
+        assert_eq!(i.image_digest, sha256(png));
+        assert_eq!(e.attachment_bytes(&i.image_digest).unwrap(), png.to_vec());
+        assert!(e.add_image_bytes(png, "image/png", "", &[]).is_err());
+        assert_eq!(e.counts().unwrap().referenced_attachments, 1);
+        e.integrity_check().unwrap();
+        e.delete_items(&[i.id.clone()]).unwrap();
+        assert!(e.attachment_bytes(&i.image_digest).is_err());
+        e.integrity_check().unwrap();
+        drop(e);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn empty_engine_reports_zero_counts() {
+        let e = Engine::open_in_memory().unwrap();
+        let c = e.counts().unwrap();
+        assert_eq!(c.items, 0);
+        assert_eq!(c.with_tags, 0);
+        assert_eq!(c.tag_links, 0);
+        assert_eq!(c.attachments, 0);
+        assert!(e.query("x", "", 10).unwrap().is_empty());
+        e.integrity_check().unwrap();
+    }
+    #[test]
+    fn pins_sort_first_and_multi_delete_keeps_pin_lists() {
+        let e = Engine::open_in_memory().unwrap();
+        let t = e.add_tag("置顶").unwrap();
+        // Pins only apply to a tag view, which is how the UI uses them.
+        let a = e.add_text("置顶条目甲", "", &[t.code.clone()], "").unwrap();
+        let b = e.add_text("普通条目乙", "", &[t.code.clone()], "").unwrap();
+        let c = e.add_text("置顶条目丙", "", &[t.code.clone()], "").unwrap();
+        e.set_pins(&t.code, &[a.id.clone(), c.id.clone()]).unwrap();
+        let rows = e.query("", &t.code, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, a.id);
+        assert_eq!(rows[1].id, c.id);
+        assert_eq!(rows[2].id, b.id);
+        assert_eq!(e.delete_items(&[a.id.clone(), c.id.clone()]).unwrap(), 2);
+        assert!(e.pin_ids(&t.code).unwrap().is_empty());
+        assert_eq!(e.counts().unwrap().pins, 0);
+        e.set_pins(&t.code, &[b.id.clone()]).unwrap();
+        assert_eq!(e.pin_ids(&t.code).unwrap(), vec![b.id.clone()]);
+    }
+    #[test]
+    fn json_import_roundtrip_preserves_references_and_unreferenced_blobs() {
+        let dir = std::env::temp_dir().join(format!("kuaite-import-test-{}", now_ms()));
+        let bdir = dir.join("backup");
+        fs::create_dir_all(bdir.join("attachments")).unwrap();
+        let png1 = b"\x89PNG\r\n\x1a\nfirst-synthetic-png";
+        let png2 = b"\x89PNG\r\n\x1a\nsecond-synthetic-png";
+        fs::write(bdir.join("attachments/a.png"), png1).unwrap();
+        fs::write(bdir.join("attachments/b.png"), png2).unwrap();
+        let enc = |b: &[u8]| {
+            let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::from("md5-");
+            for ch in b.chunks(3) {
+                let n = ((ch[0] as u32) << 16)
+                    | ((ch.get(1).copied().unwrap_or(0) as u32) << 8)
+                    | (ch.get(2).copied().unwrap_or(0) as u32);
+                out.push(table[((n >> 18) & 63) as usize] as char);
+                out.push(table[((n >> 12) & 63) as usize] as char);
+                out.push(if ch.len() > 1 {
+                    table[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if ch.len() > 2 {
+                    table[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let d1 = sha256(png1);
+        let d2 = sha256(png2);
+        let doc = serde_json::json!({
             "format":"utools-collection-backup","formatVersion":1,
             "tags":[{"code":"tag-a","name":"合成标签","explain":"标签","icon":"tag.png"},{"code":"tag-b","name":"第二个标签"}],
             "attachments":[
@@ -1218,22 +2194,54 @@ mod tests {
             "usage":[{"itemId":"collection/collect/1","count":7,"useAtMs":555}],
             "deleted":{"collectionTombstones":["collection/collect/deleted",{"id":"collection/collect/deleted2"}],"tagTombstones":["//feature/collection/dead"]}
         });
-        let file=bdir.join("backup.json");fs::write(&file,serde_json::to_vec(&doc).unwrap()).unwrap();
-        let snap=read_legacy_backup(&file).unwrap();
-        assert_eq!(snap.items.len(),2);assert_eq!(snap.items[0].tags,vec!["tag-a","tag-b"]);assert_eq!(snap.items[1].image_digest,d1);assert_eq!(snap.attachments.len(),2);assert_eq!(snap.deleted_items.len(),2);assert_eq!(snap.usage[0].count,7);
-        let mut e=Engine::open(&dir.join("db/kuaitie.db")).unwrap();let report=e.import_file(&file).unwrap();
-        assert_eq!(report.counts.items,2);assert_eq!(report.counts.text,1);assert_eq!(report.counts.images,1);assert_eq!(report.counts.tag_links,3);assert_eq!(report.counts.attachments,2);assert_eq!(report.counts.referenced_attachments,1);assert_eq!(report.counts.deleted_items,2);assert_eq!(report.counts.usage,1);
-        assert_eq!(e.attachment_bytes(&d1).unwrap(),png1.to_vec());assert_eq!(e.attachment_bytes(&d2).unwrap(),png2.to_vec());assert_eq!(e.query("second note","",10).unwrap().len(),1);assert_eq!(e.query("SECOND note","tag-a",10).unwrap().len(),1);assert_eq!(e.query("second","tag-b",10).unwrap().len(),1);assert_eq!(e.query("pic","tag-a",10).unwrap().len(),1);
-        assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().use_count,7);assert_eq!(e.get_item("collection/collect/1").unwrap().unwrap().remark,"note");
+        let file = bdir.join("backup.json");
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let snap = read_legacy_backup(&file).unwrap();
+        assert_eq!(snap.items.len(), 2);
+        assert_eq!(snap.items[0].tags, vec!["tag-a", "tag-b"]);
+        assert_eq!(snap.items[1].image_digest, d1);
+        assert_eq!(snap.attachments.len(), 2);
+        assert_eq!(snap.deleted_items.len(), 2);
+        assert_eq!(snap.usage[0].count, 7);
+        let mut e = Engine::open(&dir.join("db/kuaitie.db")).unwrap();
+        let report = e.import_file(&file).unwrap();
+        assert_eq!(report.counts.items, 2);
+        assert_eq!(report.counts.text, 1);
+        assert_eq!(report.counts.images, 1);
+        assert_eq!(report.counts.tag_links, 3);
+        assert_eq!(report.counts.attachments, 2);
+        assert_eq!(report.counts.referenced_attachments, 1);
+        assert_eq!(report.counts.deleted_items, 2);
+        assert_eq!(report.counts.usage, 1);
+        assert_eq!(e.attachment_bytes(&d1).unwrap(), png1.to_vec());
+        assert_eq!(e.attachment_bytes(&d2).unwrap(), png2.to_vec());
+        assert_eq!(e.query("second note", "", 10).unwrap().len(), 1);
+        assert_eq!(e.query("SECOND note", "tag-a", 10).unwrap().len(), 1);
+        assert_eq!(e.query("second", "tag-b", 10).unwrap().len(), 1);
+        assert_eq!(e.query("pic", "tag-a", 10).unwrap().len(), 1);
+        assert_eq!(
+            e.get_item("collection/collect/1")
+                .unwrap()
+                .unwrap()
+                .use_count,
+            7
+        );
+        assert_eq!(
+            e.get_item("collection/collect/1").unwrap().unwrap().remark,
+            "note"
+        );
         e.integrity_check().unwrap();
         // Corrupt a source attachment after import; application copy stays intact.
-        fs::write(bdir.join("attachments/a.png"),b"modified source").unwrap();assert_eq!(e.attachment_bytes(&d1).unwrap(),png1.to_vec());
-        drop(e);let _=fs::remove_dir_all(&dir);
+        fs::write(bdir.join("attachments/a.png"), b"modified source").unwrap();
+        assert_eq!(e.attachment_bytes(&d1).unwrap(), png1.to_vec());
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
-    fn malformed_references_and_path_traversal_are_rejected_before_writes(){
-        let dir=std::env::temp_dir().join(format!("kuaite-reject-test-{}",now_ms()));fs::create_dir_all(&dir).unwrap();
-        let cases=[
+    fn malformed_references_and_path_traversal_are_rejected_before_writes() {
+        let dir = std::env::temp_dir().join(format!("kuaite-reject-test-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let cases = [
             serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"text","content":"x","createdMs":1,"tags":[{"code":"missing"}]}],"usage":[],"attachments":[],"deleted":{}}),
             serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"text","content":"x","createdMs":1,"tags":[]},{"id":"i","type":"text","content":"y","createdMs":2,"tags":[]}],"usage":[],"attachments":[],"deleted":{}}),
             serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"image","image":{"digest":"00000000000000000000000000000000","contentType":"image/png"},"createdMs":1,"tags":[]}],"usage":[],"attachments":[],"deleted":{}}),
@@ -1243,12 +2251,24 @@ mod tests {
             // A backup without a `deleted` section is still a valid backup.
             serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[{"id":"i","type":"text","content":"x","createdMs":1,"tags":[]}]}),
         ];
-        for (i,doc) in cases.iter().enumerate(){let p=dir.join(format!("{i}.json"));fs::write(&p,serde_json::to_vec(doc).unwrap()).unwrap();if i==5 {assert!(read_legacy_backup(&p).is_ok());} else {assert!(read_legacy_backup(&p).is_err());}}
-        let png=b"\x89PNG\r\n\x1a\npath-check";fs::write(dir.join("inside.png"),png).unwrap();
-        let out=dir.join("outside.png");fs::write(&out,png).unwrap();
+        for (i, doc) in cases.iter().enumerate() {
+            let p = dir.join(format!("{i}.json"));
+            fs::write(&p, serde_json::to_vec(doc).unwrap()).unwrap();
+            if i == 5 {
+                assert!(read_legacy_backup(&p).is_ok());
+            } else {
+                assert!(read_legacy_backup(&p).is_err());
+            }
+        }
+        let png = b"\x89PNG\r\n\x1a\npath-check";
+        fs::write(dir.join("inside.png"), png).unwrap();
+        let out = dir.join("outside.png");
+        fs::write(&out, png).unwrap();
         // Valid digest so the rejection has to come from the path traversal check.
-        let doc=serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[],"usage":[],"attachments":[{"digest":"md5-AQEBAQEBAQEBAQEBAQEBAQ==","contentType":"image/png","length":png.len(),"file":"../outside.png","sha256":sha256(png)}],"deleted":{}});
-        let p=dir.join("escape.json");fs::write(&p,serde_json::to_vec(&doc).unwrap()).unwrap();assert!(read_legacy_backup(&p).is_err());
-        let _=fs::remove_dir_all(&dir);
+        let doc = serde_json::json!({"format":"utools-collection-backup","formatVersion":1,"tags":[],"items":[],"usage":[],"attachments":[{"digest":"md5-AQEBAQEBAQEBAQEBAQEBAQ==","contentType":"image/png","length":png.len(),"file":"../outside.png","sha256":sha256(png)}],"deleted":{}});
+        let p = dir.join("escape.json");
+        fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(read_legacy_backup(&p).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
