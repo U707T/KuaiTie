@@ -218,7 +218,7 @@ pub fn read_legacy_backup(json: &Path) -> Result<Snapshot> {
         if !valid_mime(&mime) { bail!("不支持的图片类型 {mime}"); }
         let len = a.length.ok_or_else(|| anyhow!("附件缺少长度"))?;
         if len <= 0 || len as u64 > MAX_IMAGE_BYTES { bail!("图片附件大小无效"); }
-        let _ = image_inside(&root, a.file.as_deref().ok_or_else(|| anyhow!("附件缺少路径"))?)?;
+        let file = image_inside(&root, a.file.as_deref().ok_or_else(|| anyhow!("附件缺少路径"))?)?;
         let data = fs::read(&file)?;
         if data.len() as u64 != len as u64 || data.len() as u64 > MAX_IMAGE_BYTES { bail!("图片附件长度不一致"); }
         let actual = sha256(&data);
