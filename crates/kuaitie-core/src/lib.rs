@@ -45,6 +45,8 @@ const WIPE_TABLES: [&str; 9] = [
     "fts_items",
 ];
 
+pub fn now_ms_public() -> i64 { now_ms() }
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

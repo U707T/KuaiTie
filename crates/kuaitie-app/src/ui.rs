@@ -437,6 +437,16 @@ impl KuaiTie {
         let max = (self.results.len() + view::PAGE - 1) / view::PAGE;
         self.page = self.page.clamp(1, max.max(1));
     }
+    /// Same ordering the engine produces: most recently used (falling back to
+    /// creation time) first, ties broken by id for stability.
+    fn sort_items(&mut self) {
+        self.items.sort_by(|a, b| {
+            b.last_used_ms
+                .max(b.created_ms)
+                .cmp(&a.last_used_ms.max(a.created_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
     fn selected_item(&self) -> Option<&Item> {
         self.results.get(self.selected)
     }
@@ -587,8 +597,18 @@ impl KuaiTie {
                 if let Err(err) = e.record_use(&item.id) {
                     self.error("使用记录失败", err);
                 }
+                // Reloading the whole library after every paste costs a full
+                // snapshot of 16k notes on the hot path. The only thing that
+                // changed is this item's use counter, so patch it in memory and
+                // restore the same ordering the database would produce.
                 let selected_id = item.id.clone();
-                self.refresh();
+                let now_ms = kuaitie_core::now_ms_public();
+                if let Some(stored) = self.items.iter_mut().find(|i| i.id == selected_id) {
+                    stored.use_count += 1;
+                    stored.last_used_ms = now_ms;
+                }
+                self.sort_items();
+                self.apply_filter();
                 if let Some(pos) = self.results.iter().position(|i| i.id == selected_id) {
                     self.selected = pos;
                 }
