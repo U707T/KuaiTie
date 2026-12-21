@@ -146,7 +146,7 @@ pub fn render_code(ui:&egui::Ui,text:&str,lang:&str,width:f32,p:Palette)->Arc<Ga
     ui.fonts(|fonts| fonts.layout_job(code_job(text,lang,width,p)))
 }
 
-pub fn copy_feedback(text:&str,ok:bool)->(String,Color32){(if ok{"已复制"}else{"复制失败"}).to_string(),if ok{Color32::from_rgb(46,125,50)}else{ERROR}}
+pub fn copy_feedback(_text:&str,ok:bool)->(String,Color32){(if ok{"已复制"}else{"复制失败"}.to_string(),if ok{Color32::from_rgb(46,125,50)}else{ERROR})}
 
 /// Custom note card, used with either SQLite data or synthetic preview data.
 pub struct CardState<'a>{pub selected:bool,pub pinned:bool,pub batch:bool,pub checked:bool,pub palette:Palette,pub _marker:std::marker::PhantomData<&'a Item>}
