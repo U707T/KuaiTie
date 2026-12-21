@@ -83,13 +83,12 @@ pub struct KuaiTie {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct Settings { dark: Option<bool>, hotkey: String, width: f32, height: f32, x: Option<f32>, y: Option<f32>, hide_on_copy: bool, auto_paste: bool }
-impl Default for Settings { fn default()->Self{Self{dark:None,hotkey:crate::hotkeys::DEFAULT_HOTKEY.into(),width:1000.0,height:680.0,x:None,y:None,hide_on_copy:true,auto_paste:true}} }
+struct Settings { dark: Option<bool>, hotkey: String, hide_on_copy: bool, auto_paste: bool }
+impl Default for Settings { fn default()->Self{Self{dark:None,hotkey:crate::hotkeys::DEFAULT_HOTKEY.into(),hide_on_copy:true,auto_paste:true}} }
 
 fn load_settings(path:&Path)->Settings{
     std::fs::read(path).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
-fn valid_dimensions(width:f32,height:f32)->(f32,f32){if width.is_finite()&&height.is_finite()&&(720.0..=4000.0).contains(&width)&&(480.0..=3000.0).contains(&height){(width,height)}else{(1000.0,680.0)}}
 
 impl KuaiTie {
     pub fn new(cc:&eframe::CreationContext<'_>,args:Vec<String>)->Result<Self>{

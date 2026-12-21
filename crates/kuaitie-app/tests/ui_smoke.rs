@@ -8,7 +8,6 @@ mod view;
 use eframe::egui::{self, Context, RawInput};
 use kuaitie_core::{Engine, Item};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 fn ctx()->Context{let c=Context::default();view::install(&c);c}
 fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into(),kind:kind.into(),content:body.into(),remark:"合成备注".into(),content_type:if lang.is_empty(){String::new()}else{"code".into()},code_lang:lang.into(),created_ms:1,rev:"1-fixture".into(),tags:vec![],image_digest:if kind=="image"{"digest".into()}else{String::new()},image_mime:String::new(),image_bytes:0,use_count:0,last_used_ms:0}}
@@ -74,8 +73,6 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
     let dir=std::env::temp_dir().join(format!("kuaite-ui-fixture-{}",std::process::id()));
     let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
     let backup=dir.join("backup.json");
-    let data=std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/make_fixture.py")).unwrap();
-    let _=data;
     // Build a small equivalent snapshot in memory for CI independence from Python.
     let mut e=Engine::open(&dir.join("k.db")).unwrap();
     let t=e.add_tag("合成标签").unwrap();
@@ -90,5 +87,4 @@ fn item(kind:&str,body:&str,lang:&str)->Item{Item{id:"collection/collect/1".into
     assert_eq!(view::truncate_chars("快贴",1),"快…");assert_eq!(view::truncate_chars("ok",8),"ok");
     let mut tags=vec![kuaitie_core::Tag{code:"1".into(),name:"Zeta".into(),explain:String::new(),icon:String::new(),rev:String::new()},kuaitie_core::Tag{code:"2".into(),name:"alpha".into(),explain:String::new(),icon:String::new(),rev:String::new()},kuaitie_core::Tag{code:"3".into(),name:"中文".into(),explain:String::new(),icon:String::new(),rev:String::new()}];
     view::tag_sort(&mut tags);assert_eq!(tags[0].name,"Zeta");assert_eq!(tags[1].name,"alpha");
-    let _unused=Arc::new(0);
 }
