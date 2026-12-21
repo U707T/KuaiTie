@@ -74,7 +74,7 @@ impl Hotkey {
     }
 }
 #[cfg(feature = "desktop")]
-impl Drop for Hotkey { fn drop(&mut self) { if let Ok(mut guard)=self.manager.lock() { if let (Some(mgr),Some(hk))=(guard.as_ref(),self.current) {let _=mgr.unregister(hk);} } } }
+impl Drop for Hotkey { fn drop(&mut self) { if let Ok(guard)=self.manager.lock() { if let (Some(mgr),Some(hk))=(guard.as_ref(),self.current) {let _=mgr.unregister(hk);} } } }
 
 /// Screen capture stays in memory until the editor confirms Save. No files
 /// are created in the uTools temp directory.
