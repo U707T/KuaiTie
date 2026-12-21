@@ -402,7 +402,7 @@ impl KuaiTie {
             }
         });
         self.scroll_reset=false;
-        if self.scroll_to_selected { let y=selected as f32*(row+10.0); let view=output.inner_rect; let offset=if y<view.top(){y-view.top()}else if y+row>view.bottom(){y+row-view.bottom()}else{0.0}; if offset!=0.0 { let mut st=output.state.clone(); st.offset.y=(st.offset.y+offset).max(0.0); ctx.data_mut(|d|d.insert_persistent::<egui::scroll_area::State>(egui::Id::new(MAIN_SCROLL),st)); } self.scroll_to_selected=false; }
+        if self.scroll_to_selected { let y=selected as f32*(row+10.0); let view=output.inner_rect; let offset=if y<view.top(){y-view.top()}else if y+row>view.bottom(){y+row-view.bottom()}else{0.0}; if offset!=0.0 { let mut st=output.state.clone(); st.offset.y=(st.offset.y+offset).max(0.0); ctx.data_mut(|d|d.insert_temp(egui::Id::new(MAIN_SCROLL),st)); } self.scroll_to_selected=false; }
         if let Some(idx)=secondary_idx { self.selected=idx; if let Some(id)=ids.get(idx){ self.menu_note=Some((id.clone(),pointer.unwrap_or(egui::pos2(120.0,120.0)))); } }
         if let Some(idx)=clicked{self.selected=idx;self.scroll_to_selected=false;}
         if let Some(idx)=double{if !self.batch{if let Some(item)=self.results.get(idx).cloned(){self.selected=idx;self.copy(ctx,&item,None,true);}}}
