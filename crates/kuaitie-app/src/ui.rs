@@ -347,7 +347,7 @@ impl KuaiTie {
         let untagged=(total as i64-tagged).max(0);
         ScrollArea::vertical().id_salt(TAG_SCROLL).auto_shrink([false,false]).show(ui,|ui|{
             ui.set_min_width(ui.available_width());
-            if self.tag_row(ui,"全部",total as i64,self.mode==Mode::All,"▦"){self.set_mode(Mode::All,String::new());}
+            if self.tag_row(ui,"全部",total,self.mode==Mode::All,"▦"){self.set_mode(Mode::All,String::new());}
             if self.tag_row(ui,"无标签",untagged as usize,self.mode==Mode::Untagged,"◇"){self.set_mode(Mode::Untagged,String::new());}
             ui.add_space(7.0);ui.separator();ui.add_space(3.0);
             let tags=self.tags.clone();
