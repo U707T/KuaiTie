@@ -440,7 +440,12 @@ impl<'a> Tx<'a> {
     }
     fn commit(mut self) -> Result<()> {
         self.done = true;
-        if self.top_level { self.conn.execute_batch("COMMIT") } else { self.conn.execute_batch(&format!("RELEASE {}", self.name)) }
+        if self.top_level {
+            self.conn.execute_batch("COMMIT")?;
+        } else {
+            self.conn.execute_batch(&format!("RELEASE {}", self.name))?;
+        }
+        Ok(())
     }
     fn connection(&self) -> &'a Connection { self.conn }
 }
