@@ -2590,6 +2590,32 @@ impl eframe::App for KuaiTie {
             view::theme(ctx, self.dark);
             self.applied_theme = Some(self.dark);
         }
+        // Temporary diagnostics: KUAITE_DIAG=<file> appends one line per frame
+        // so a blank window can be told apart from "update never runs".
+        if let Ok(path) = std::env::var("KUAITE_DIAG") {
+            let line = format!(
+                "frame screen={:?} ppp={} items={} tags={} results={} startup_error={}\n",
+                ctx.screen_rect(),
+                ctx.pixels_per_point(),
+                self.items.len(),
+                self.tags.len(),
+                self.results.len(),
+                self.startup_error.is_some()
+            );
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        // KUAITE_MIN_UI=1 draws one trivial panel, proving the window/renderer
+        // path works independently of the real layout.
+        if std::env::var_os("KUAITE_MIN_UI").is_some() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("MIN UI OK");
+                ui.label(format!("items={} tags={}", self.items.len(), self.tags.len()));
+            });
+            return;
+        }
         self.load_scroll_cleared(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
