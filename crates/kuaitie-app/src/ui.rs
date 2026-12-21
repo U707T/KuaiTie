@@ -390,7 +390,7 @@ impl KuaiTie {
                 if resp.double_clicked{double=Some(idx);}
                 if resp.toggled{toggled=Some(item.id.clone());}
                 if resp.open_image{open_img=Some(item.clone());}
-                if right_now && pointer.is_some_and(|pt|pt.x>=ui.min_rect().left() && pt.y>=before_y && pt.y<before_y+row){secondary_idx=Some(idx);}
+                if right_now && pointer.is_some_and(|pt|pt.y>=before_y && pt.y<before_y+row){secondary_idx=Some(idx);}
             }
         });
         self.scroll_reset=false;
@@ -616,7 +616,6 @@ impl KuaiTie {
         }
     }
     fn tag_menus(&mut self,ctx:&egui::Context){
-        let p=self.p();
         if let Some((code,pos))=self.menu_tag.clone(){
             let mut close=false;let mut edit=false;let mut delete=false;
             egui::Area::new(egui::Id::new("kuaite-tag-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx,|ui|{
@@ -638,7 +637,6 @@ impl KuaiTie {
             });
             if !action.is_empty(){if let Some(item)=self.items.iter().find(|i|i.id==id).cloned(){match action.as_str(){"paste"=>self.copy(ctx,&item,None,true),"copy"=>self.copy(ctx,&item,None,false),"edit"=>self.open_edit(&id),"delete"=>self.delete_confirm(vec![id.clone()]),"pin"=>{if self.show_pins(&id){self.unpin(&id);}else{self.pin(&id);}},_=>{}}self.menu_note=None;}}
             else if ctx.input(|i|i.pointer.primary_clicked()||i.pointer.secondary_clicked())&&!ctx.is_pointer_over_area(){self.menu_note=None;}
-            let _=p;
         }
     }
     fn overlays(&mut self,ctx:&egui::Context){
