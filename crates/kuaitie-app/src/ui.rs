@@ -2,7 +2,7 @@
 //! window never opens the original uTools LevelDB. No network is used.
 use crate::view::{self, Palette};
 use anyhow::{anyhow, Result};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use kuaitie_core::{normalize_capture, Engine, Item, Tag};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -143,6 +143,8 @@ impl KuaiTie {
         let Some(e)=self.engine.as_ref() else{return;};
         let needed:HashSet<&str>=self.results.iter().filter(|i|i.kind=="image"&&i.created_ms>0).map(|i|i.image_digest.as_str()).collect();
         self.textures.retain(|k,_|needed.contains(k.as_str()));
+        self.code_cache.retain(|k,_|{let id=k.split(':').next().unwrap_or("");self.results.iter().any(|i|i.id==id)});
+        if self.code_cache.len()>128{self.code_cache.clear();}
         if self.textures.len()>96 {self.textures.clear();}
         for digest in needed {
             if self.textures.contains_key(digest){continue;}
@@ -283,7 +285,6 @@ impl KuaiTie {
             return;
         }
         if self.menu_note.is_some()&&esc {self.menu_note=None;return;}
-        if typing&&!search_focus{return;}
         if typing&&!search_focus{return;}
         if !self.batch && !self.results.is_empty(){
             if down||right {if self.selected+1<self.results.len(){self.selected+=1;self.scroll_to_selected=true;}}

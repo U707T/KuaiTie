@@ -1,8 +1,8 @@
 use anyhow::{anyhow, bail, Result};
-use kuaitie_core::{normalize_capture, Engine, Counts, Snapshot};
+use kuaitie_core::{normalize_capture, Engine, Counts};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 fn usage() -> &'static str {
@@ -86,5 +86,3 @@ fn run()->Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _snapshot_type_check(s:&Snapshot)->usize{s.items.len()}

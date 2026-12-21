@@ -192,7 +192,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
                     painter.rect_filled(btn,CornerRadius::same(13),p.card.gamma_multiply(0.92));
                     painter.text(btn.center(),Align2::CENTER_CENTER,"↗",font(17.0),p.muted);
                 }else{
-                    painter.text(rect.center(),Align2::CENTER_CENTER,"图片载入中…",font(13.0),p.muted);
+                    painter.text(rect.center(),Align2::CENTER_CENTER,"图片暂不可用",font(13.0),p.muted);
                 }
             }else if item.code_lang.is_empty(){
                 let galley=ui.fonts(|f|f.layout(item.content.chars().take(1000).collect::<String>(),font(14.0),p.text,(avail-20.0).max(80.0)));
@@ -205,7 +205,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
                 let clip=Rect::from_min_max(egui::pos2(rect.left()+1.0,rect.top()+1.0),egui::pos2(rect.right()-1.0,rect.bottom()-1.0));
                 painter.with_clip_rect(clip).galley(egui::pos2(rect.left()+11.0,rect.top()+8.0),galley,p.text);
             }
-            if !item.remark.is_empty() && item.kind=="text"{
+            if !item.remark.is_empty(){
                 let sep_y=rect.bottom()-27.0;
                 painter.line_segment([egui::pos2(rect.left()+10.0,sep_y),egui::pos2(rect.right()-10.0,sep_y)],Stroke::new(1.0,p.line));
                 let remark=truncate_chars(&item.remark,80);
@@ -218,7 +218,6 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
                 painter.rect_stroke(badge,CornerRadius::same(4),Stroke::new(1.0,AMBER),egui::StrokeKind::Inside);
                 painter.text(badge.center(),Align2::CENTER_CENTER,"置顶",font(11.0),AMBER);
             }
-            let _=card_rect;
             response
         });
         let inner=result.inner;
