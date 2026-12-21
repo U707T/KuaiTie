@@ -483,10 +483,11 @@ impl KuaiTie {
         let languages=LANGS;
         let mut remove_image=false;let mut pick_file=false;let mut capture=false;let mut save=false;let mut cancel=false;let mut remove_tag:Option<String>=None;
         let form_key=self.form_key;
+        {
         let Some(form)=self.form.as_mut() else{return;};
         ui.label(RichText::new("标签").size(12.5).color(p.muted));
         ui.horizontal_wrapped(|ui|{
-            for code in &form.selected_tags{if view::chip(ui,&format!("{}  ×",names.get(code).map(String::as_str).unwrap_or(code.as_str())),p.accent).on_hover_text("点击移除标签"){if b.clicked(){remove_tag=Some(code.clone());}}}
+            for code in &form.selected_tags{let b=view::chip(ui,&format!("{}  ×",names.get(code).map(String::as_str).unwrap_or(code.as_str())),p.accent).on_hover_text("点击移除标签");if b.clicked(){remove_tag=Some(code.clone());}}
         });
         let filter=form.tag_query.to_lowercase();
         let candidates:Vec<&Tag>=options.iter().filter(|t|!form.selected_tags.contains(&t.code)&&(filter.is_empty()||t.name.to_lowercase().contains(&filter))).take(8).collect();
@@ -494,7 +495,7 @@ impl KuaiTie {
         if tag_resp.changed(){}
         if tag_resp.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)){
             let new=form.tag_query.trim().to_string();
-            if !new.is_empty()&&!form.selected_tags.iter().any(|c|self.tag_label(c)==new){
+            if !new.is_empty()&&!form.selected_tags.iter().any(|c|names.get(c).map(String::as_str).unwrap_or(c.as_str())==new){
                 let code=options.iter().find(|t|t.name==new).map(|t|t.code.clone()).unwrap_or_else(||kuaitie_core::legacy_tag_code(&new));
                 form.selected_tags.push(code);form.tag_query.clear();tag_resp.request_focus();
             }
@@ -555,6 +556,7 @@ impl KuaiTie {
         });
         if let Some(code)=remove_tag{form.selected_tags.retain(|c|c!=&code);}
         if remove_image{form.image=None;form.original_image=false;form.focus_pending=true;}
+        }
         if pick_file{self.choose_file(ctx);}
         if capture{self.capture(ctx);}
         if cancel&&self.dialog==Some(Dialog::Note){self.dialog=None;self.form=None;ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));}
