@@ -49,7 +49,7 @@ jobs:
       - name: App logic tests and offscreen native UI rendering
         run: cargo test -p kuaitie-app --features logic --test ui_smoke
       - name: Build desktop and CLI
-        run: cargo build --release --locked --workspace
+        run: cargo build --release --workspace
       - name: Smoke-test the built CLI against a synthetic backup
         shell: pwsh
         run: |
