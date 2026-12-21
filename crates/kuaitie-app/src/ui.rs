@@ -266,10 +266,11 @@ impl KuaiTie {
         let mods=ctx.input(|i|i.modifiers);
         let new_shortcut=ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::N));
         let edit_shortcut=ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::E));
-        let copy_shortcut=ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::C));
         let del_shortcut=ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Delete));
+        let copy_shortcut=if !typing&&!search_focus{ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::C))}else{false};
         let comma=ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::Comma));
         if comma{self.show_help=!self.show_help;}
+        if copy_shortcut&&!self.batch {if let Some(item)=self.selected_item().cloned(){self.copy(ctx,&item,None,false);}return;}
         if new_shortcut && !self.batch {self.open_new();return;}
         if edit_shortcut && !self.batch {if let Some(id)=self.selected_item().map(|i|i.id.clone()){self.open_edit(&id);}return;}
         if self.batch {
@@ -283,13 +284,13 @@ impl KuaiTie {
         }
         if self.menu_note.is_some()&&esc {self.menu_note=None;return;}
         if typing&&!search_focus{return;}
+        if typing&&!search_focus{return;}
         if !self.batch && !self.results.is_empty(){
             if down||right {if self.selected+1<self.results.len(){self.selected+=1;self.scroll_to_selected=true;}}
             else if up||left {self.selected=self.selected.saturating_sub(1);self.scroll_to_selected=true;}
             if enter&&!mods.shift&&!search_focus {if let Some(item)=self.selected_item().cloned(){self.copy(ctx,&item,None,true);}return;}
             if del_shortcut {let id=self.results[self.selected].id.clone();self.delete_confirm(vec![id]);return;}
         }
-        if copy_shortcut && !self.batch && !typing && !search_focus {if let Some(item)=self.selected_item().cloned(){self.copy(ctx,&item,None,false);}}
     }
     fn open_settings_menu(&mut self,ctx:&egui::Context,ui:&mut Ui){
         let mut theme_toggle=false;let mut open_settings=false;let mut open_help=false;let mut export_json=false;let mut export_sqlite=false;let mut import=false;let mut quit=false;
@@ -584,7 +585,7 @@ impl KuaiTie {
     fn dialogs(&mut self,ctx:&egui::Context){
         let Some(kind)=self.dialog else{return;};
         let p=self.p();
-        if ctx.input(|i|i.key_pressed(Key::Escape))&&kind!=Dialog::Note{self.dialog=None;self.choice=None;return;}
+        if ctx.input(|i|i.key_pressed(Key::Escape))&&kind!=Dialog::Note&&kind!=Dialog::Import{self.dialog=None;self.choice=None;return;}
         match kind{
             Dialog::Note=>{
                 let title=if self.form.as_ref().is_some_and(|f|f.id.is_some()){"编辑记录"}else{"新增记录"};
