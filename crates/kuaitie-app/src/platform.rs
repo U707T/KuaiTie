@@ -32,8 +32,8 @@ pub fn set_clipboard(data: ClipboardData) -> Result<()> {
 pub fn paste_foreground() {
     // Let the native window hide and focus return to the previous application.
     std::thread::sleep(std::time::Duration::from_millis(140));
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_V};
-    let key = |vk: u16, flags: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_V};
+    let key = |vk: u16, flags: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { ki: windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
     // Avoid injecting V while the user is still physically holding a modifier.
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
     let held = [VK_LSHIFT,VK_RSHIFT,VK_LCONTROL,VK_RCONTROL,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN].into_iter().any(|k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0);

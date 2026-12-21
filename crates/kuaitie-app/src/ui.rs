@@ -116,15 +116,19 @@ impl KuaiTie {
             e.integrity_check()?;
             let tags=e.tags_with_counts()?; let mut pins=HashMap::new();
             for (t,_) in &tags {pins.insert(t.code.clone(),e.pin_ids(&t.code)?);}
-            let results=e.query(&self.query,self.active_tag(),usize::MAX)?;
+            let results=e.query("","",usize::MAX)?;
             Ok((results,tags,pins))
         })();
         match loaded {Ok((items,tags,pins))=>{self.items=items;self.tags=tags;self.pins=pins;self.apply_filter();},Err(e)=>self.error("读取失败",e)}
     }
     fn active_tag(&self)->&str{match self.mode{Mode::All=>"",Mode::Untagged=>"empty",Mode::Tag=>&self.tag_code}}
     fn apply_filter(&mut self){
-        let Some(e)=self.engine.as_ref() else{self.results.clear();return;};
-        match e.query(&self.query,self.active_tag(),usize::MAX){Ok(rows)=>{self.results=rows;if self.selected>=self.results.len(){self.selected=0;}let max=(self.results.len()+view::PAGE-1)/view::PAGE;self.page=self.page.clamp(1,max.max(1));},Err(e)=>self.error("搜索失败",e)}
+        let mut rows:Vec<Item>=self.items.iter().filter(|i|item_matches(i,&self.query,self.mode,&self.tag_code)).cloned().collect();
+        if self.mode==Mode::Tag { let pins=self.pins.get(&self.tag_code).cloned().unwrap_or_default(); rows.sort_by_key(|i|pins.iter().position(|id|id==&i.id)); }
+        self.results=rows;
+        if self.selected>=self.results.len(){self.selected=0;}
+        let max=(self.results.len()+view::PAGE-1)/view::PAGE;
+        self.page=self.page.clamp(1,max.max(1));
     }
     fn selected_item(&self)->Option<&Item>{self.results.get(self.selected)}
     fn show_pins(&self,id:&str)->bool{self.pins.get(self.active_tag()).is_some_and(|v|v.contains(&id.to_string()))}
@@ -159,7 +163,8 @@ impl KuaiTie {
         match result {Ok(())=>{
             let copied=copy_line.is_none();
             if let Err(err)=e.record_use(&item.id){self.error("使用记录失败",err);}
-            self.refresh();
+            let selected_id=item.id.clone();self.refresh();
+            if let Some(pos)=self.results.iter().position(|i|i.id==selected_id){self.selected=pos;}
             if copied && self.settings.hide_on_copy {ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}
             if copied && paste && self.settings.auto_paste {crate::platform::paste_foreground();}
             self.toast(ToastKind::Success,if copy_line.is_some(){"该行文本已复制"}else if paste{"已复制并发送 Ctrl+V"}else{"已复制"});
@@ -663,6 +668,12 @@ impl KuaiTie {
     }
 }
 
+fn item_matches(item:&Item,query:&str,mode:Mode,tag:&str)->bool{
+    let tag_ok=match mode{Mode::All=>true,Mode::Untagged=>item.tags.is_empty(),Mode::Tag=>item.tags.iter().any(|t|t==tag)};
+    if !tag_ok{return false;}
+    let hay=if item.kind=="image"{item.remark.to_lowercase()}else{format!("{}\n{}",item.content,item.remark).to_lowercase()};
+    query.split_whitespace().all(|term|hay.contains(&term.to_lowercase()))
+}
 fn default_data_root()->PathBuf{
     if let Some(local)=std::env::var_os("LOCALAPPDATA"){PathBuf::from(local).join("KuaiTie")}else{std::env::current_dir().unwrap_or_else(|_|PathBuf::from(".")).join(".kuaite-data")}
 }
