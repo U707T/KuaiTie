@@ -807,7 +807,7 @@ impl KuaiTie {
                 self.form = None;
                 self.refresh();
                 if let Some(id) = id {
-                    if let Some(i) = self.results.iter().position(|x| x.id == id) {
+                    if let Some(i) = self.position_of(&id) {
                         self.selected = i;
                     }
                 }
@@ -1125,8 +1125,9 @@ impl KuaiTie {
             self.batch_ids.clear();
             self.menu_note = None;
             if is_auto_pin {
-                let item = self.result_at(0).cloned();
-                self.copy(ctx, &item, None, true);
+                if let Some(item) = self.result_at(0).cloned() {
+                    self.copy(ctx, &item, None, true);
+                }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
