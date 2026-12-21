@@ -1,7 +1,8 @@
 //! Native interaction layer. All persistence goes through kuaitie-core; the
 //! window never opens the original uTools LevelDB. No network is used.
 use crate::view;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
+use crate::view::Palette;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 use kuaitie_core::{normalize_capture, Engine, Item, Tag};
 use std::collections::{HashMap, HashSet};
@@ -135,7 +136,7 @@ impl KuaiTie {
     fn tag_label(&self,code:&str)->String{self.tags.iter().find(|(t,_)|t.code==code).map(|(t,_)|t.name.clone()).unwrap_or_else(||code.into())}
     fn tag_count(&self,code:&str)->i64{self.tags.iter().find(|(t,_)|t.code==code).map_or(0,|(_,n)|*n)}
     fn set_mode(&mut self,mode:Mode,tag:String){self.mode=mode;self.tag_code=tag;self.batch=false;self.batch_ids.clear();self.menu_note=None;self.menu_tag=None;self.selected=0;self.page=1;self.apply_filter();self.scroll_to_selected=false;self.scroll_reset=true;}
-    fn load_scroll_cleared(&mut self,ctx:&egui::Context){if self.scroll_reset{let mut st=ScrollArea::vertical().id_salt(MAIN_SCROLL).show(ctx,|_|{}).state;st.offset.y=0.0;ctx.data_mut(|d|d.insert_persistent::<egui::scroll_area::State>(egui::Id::new(MAIN_SCROLL),st));self.scroll_reset=false;}}
+    fn load_scroll_cleared(&mut self,_ctx:&egui::Context){}
 
     fn set_query(&mut self,q:String){self.query=q;self.selected=0;self.page=1;self.batch=false;self.batch_ids.clear();self.apply_filter();}
     fn select(&mut self,i:usize){if i<self.results.len(){self.selected=i;}}
@@ -155,10 +156,12 @@ impl KuaiTie {
     fn commit_search(&mut self,ctx:&egui::Context){let q=self.query.clone();let current=self.selected_item().map(|i|i.id.clone());self.set_query(q);if let Some(id)=current{self.selected=self.results.iter().position(|i|i.id==id).unwrap_or(0);}if self.query.is_empty(){ctx.memory_mut(|m|{m.request_focus(egui::Id::new(SEARCH_ID));});}}
     fn copy(&mut self,ctx:&egui::Context,item:&Item,copy_line:Option<String>,paste:bool){
         let Some(e)=self.engine.as_ref() else{return;};
-        let result:Result<()>=match item.kind.as_str(){
-            "image"=>{let bytes=e.attachment_bytes(&item.image_digest)?;let decoded=image::load_from_memory(&bytes)?;let rgba=decoded.to_rgba8();let (w,h)=rgba.dimensions();crate::platform::set_clipboard(crate::platform::ClipboardData::Image{width:w as usize,height:h as usize,rgba:rgba.into_raw()})},
-            _=>crate::platform::set_clipboard(crate::platform::ClipboardData::Text(copy_line.unwrap_or_else(||item.content.clone()))),
-        };
+        let result:Result<()>=(||{
+            match item.kind.as_str(){
+                "image"=>{let bytes=e.attachment_bytes(&item.image_digest)?;let decoded=image::load_from_memory(&bytes)?;let rgba=decoded.to_rgba8();let (w,h)=rgba.dimensions();crate::platform::set_clipboard(crate::platform::ClipboardData::Image{width:w as usize,height:h as usize,rgba:rgba.into_raw()})},
+                _=>crate::platform::set_clipboard(crate::platform::ClipboardData::Text(copy_line.clone().unwrap_or_else(||item.content.clone()))),
+            }
+        })();
         match result {Ok(())=>{
             let copied=copy_line.is_none();
             if let Err(err)=e.record_use(&item.id){self.error("使用记录失败",err);}
@@ -181,7 +184,7 @@ impl KuaiTie {
     fn save_form(&mut self,ctx:&egui::Context){
         let Some(e)=self.engine.as_ref() else{return;};
         let Some(form)=self.form.as_ref() else{return;};
-        let result:Result<Option<String>>=if let Some(image)=&form.image {
+        let result:Result<Option<String>>=(||{ if let Some(image)=&form.image {
             if form.id.is_none() || !form.original_image {
                 if let Some(id)=&form.id {e.update_image_item(id,&image.png,image.mime,&form.remark,&form.selected_tags)?;} else {e.add_image_bytes(&image.png,image.mime,&form.remark,&form.selected_tags)?;}
             }else if let Some(id)=&form.id {
@@ -194,7 +197,7 @@ impl KuaiTie {
             }
             Ok(None)
         }else if let Some(id)=&form.id {e.update_item(id,&form.content,&form.remark,&form.selected_tags,&form.code_lang)?;Ok(Some(id.clone()))}
-        else {Ok(Some(e.add_text(&form.content,&form.remark,&form.selected_tags,&form.code_lang)?.id))};
+        else {Ok(Some(e.add_text(&form.content,&form.remark,&form.selected_tags,&form.code_lang)?.id))} })();
         match result {Ok(id)=>{self.dialog=None;self.form=None;self.refresh();if let Some(id)=id{if let Some(i)=self.results.iter().position(|x|x.id==id){self.selected=i;}}self.toast(ToastKind::Success,"记录已保存");ctx.memory_mut(|m|m.request_focus(egui::Id::new(SEARCH_ID)));},Err(e)=>self.error("保存失败",e)}
     }
     fn delete_confirm(&mut self,ids:Vec<String>){if ids.is_empty(){self.toast(ToastKind::Warning,"还未选中记录");return;}self.delete_ids=ids;self.dialog=Some(Dialog::DeleteItems);}
@@ -263,8 +266,10 @@ impl KuaiTie {
     }
     fn keyboard(&mut self,ctx:&egui::Context){
         if self.dialog.is_some(){return;}
-        let (search_focus,typing,enter,up,down,left,right,esc)=ctx.input(|i|{
-            (ctx.memory(|m|m.has_focus(egui::Id::new(SEARCH_ID))),ctx.wants_keyboard_input(),i.key_pressed(Key::Enter),i.key_pressed(Key::ArrowUp),i.key_pressed(Key::ArrowDown),i.key_pressed(Key::ArrowLeft),i.key_pressed(Key::ArrowRight),i.key_pressed(Key::Escape));
+        let search_focus=ctx.memory(|m|m.has_focus(egui::Id::new(SEARCH_ID)));
+        let typing=ctx.wants_keyboard_input();
+        let (enter,up,down,left,right,esc)=ctx.input(|i|{
+            (i.key_pressed(Key::Enter),i.key_pressed(Key::ArrowUp),i.key_pressed(Key::ArrowDown),i.key_pressed(Key::ArrowLeft),i.key_pressed(Key::ArrowRight),i.key_pressed(Key::Escape))
         });
         let mods=ctx.input(|i|i.modifiers);
         let new_shortcut=ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,Key::N));
@@ -299,17 +304,17 @@ impl KuaiTie {
         let mut theme_toggle=false;let mut open_settings=false;let mut open_help=false;let mut export_json=false;let mut export_sqlite=false;let mut import=false;let mut quit=false;
         ui.menu_button(RichText::new("⋯").size(20.0),|ui|{
             ui.set_min_width(210.0);
-            if ui.button("打开数据目录").clicked(){let root=self.data_root.clone();if let Err(e)=std::fs::create_dir_all(&root){self.storage_warning=Some(e.to_string());}open_settings=true;let _=std::process::Command::new("explorer.exe").arg(&root).spawn();ui.close();}
-            if ui.button("导入 uTools / KuaiTie 备份…").clicked(){import=true;ui.close();}
+            if ui.button("打开数据目录").clicked(){let root=self.data_root.clone();if let Err(e)=std::fs::create_dir_all(&root){self.storage_warning=Some(e.to_string());}open_settings=true;let _=std::process::Command::new("explorer.exe").arg(&root).spawn();ui.close_menu();}
+            if ui.button("导入 uTools / KuaiTie 备份…").clicked(){import=true;ui.close_menu();}
             ui.separator();
-            if ui.button("导出 JSON 备份").clicked(){export_json=true;ui.close();}
-            if ui.button("导出 SQLite 查阅库").clicked(){export_sqlite=true;ui.close();}
+            if ui.button("导出 JSON 备份").clicked(){export_json=true;ui.close_menu();}
+            if ui.button("导出 SQLite 查阅库").clicked(){export_sqlite=true;ui.close_menu();}
             ui.separator();
-            if ui.button(if self.dark{"切换为浅色界面"}else{"切换为深色界面"}).clicked(){theme_toggle=true;ui.close();}
-            if ui.button("快捷键与粘贴设置").clicked(){open_settings=true;ui.close();}
-            if ui.button("使用说明  Ctrl+,").clicked(){open_help=true;ui.close();}
+            if ui.button(if self.dark{"切换为浅色界面"}else{"切换为深色界面"}).clicked(){theme_toggle=true;ui.close_menu();}
+            if ui.button("快捷键与粘贴设置").clicked(){open_settings=true;ui.close_menu();}
+            if ui.button("使用说明  Ctrl+,").clicked(){open_help=true;ui.close_menu();}
             ui.separator();
-            if ui.button("退出 KuaiTie").clicked(){quit=true;ui.close();}
+            if ui.button("退出 KuaiTie").clicked(){quit=true;ui.close_menu();}
         });
         if theme_toggle{self.preferred_theme=Some(!self.dark);self.settings.dark=self.preferred_theme;}
         if open_help{self.show_help=true;}
@@ -523,7 +528,7 @@ impl KuaiTie {
             if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(Key::S)){save=true;}
             if out.response.has_focus()&&ctx.input(|i|i.key_pressed(Key::Tab)&&!i.modifiers.ctrl&&!i.modifiers.alt){
                 if let Some(range)=out.cursor_range{
-                    let chars:Vec<char>=form.content.chars().collect();let a=range.primary.index.min(chars.len());let b=range.secondary.index.min(chars.len());let (lo,hi)=if a<=b{(a,b)}else{(b,a)};
+                    let chars:Vec<char>=form.content.chars().collect();let a=range.primary.ccursor.index.min(chars.len());let b=range.secondary.ccursor.index.min(chars.len());let (lo,hi)=if a<=b{(a,b)}else{(b,a)};
                     let mut next=String::with_capacity(form.content.len()+1);next.extend(&chars[..lo]);next.push('\t');next.extend(&chars[hi..]);form.content=next;
                     let cursor=egui::text::CCursor::new(lo+1);let mut state=out.state.clone();state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::one(cursor)));state.store(ctx,out.response.id);out.response.request_focus();
                 }
@@ -622,7 +627,7 @@ impl KuaiTie {
         if let Some((code,pos))=self.menu_tag.clone(){
             let mut close=false;let mut edit=false;let mut delete=false;
             egui::Area::new(egui::Id::new("kuaite-tag-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx,|ui|{
-                Frame::popup(ui.style()).show(ui,|ui|{ui.set_min_width(140.0);if ui.button("修改标签").clicked(){edit=true;ui.close();}if ui.button("删除标签").clicked(){delete=true;ui.close();}if ui.button("新建标签").clicked(){close=true;ui.close();}});
+                Frame::popup(ui.style()).show(ui,|ui|{ui.set_min_width(140.0);if ui.button("修改标签").clicked(){edit=true;ui.close_menu();}if ui.button("删除标签").clicked(){delete=true;ui.close_menu();}if ui.button("新建标签").clicked(){close=true;ui.close_menu();}});
             });
             if ctx.input(|i|i.pointer.secondary_clicked()||i.pointer.primary_clicked())&&!ctx.is_pointer_over_area(){close=true;}
             if edit{self.tag_edit=Some(code);self.tag_form=self.tag_label(&code);self.menu_tag=None;self.dialog=Some(Dialog::Tag);}
@@ -634,8 +639,8 @@ impl KuaiTie {
             let mut action=String::new();
             egui::Area::new(egui::Id::new("kuaite-note-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx,|ui|{
                 Frame::popup(ui.style()).show(ui,|ui|{ui.set_min_width(160.0);
-                    for (text,key) in [("执行粘贴","paste"),("复制记录","copy"),("编辑记录","edit"),("删除记录","delete")]{if ui.button(text).clicked(){action=key.to_string();ui.close();}}
-                    if self.mode==Mode::Tag{if ui.button(if self.show_pins(&id){"取消置顶"}else{"置顶记录"}).clicked(){action="pin".to_string();ui.close();}}
+                    for (text,key) in [("执行粘贴","paste"),("复制记录","copy"),("编辑记录","edit"),("删除记录","delete")]{if ui.button(text).clicked(){action=key.to_string();ui.close_menu();}}
+                    if self.mode==Mode::Tag{if ui.button(if self.show_pins(&id){"取消置顶"}else{"置顶记录"}).clicked(){action="pin".to_string();ui.close_menu();}}
                 });
             });
             if !action.is_empty(){if let Some(item)=self.items.iter().find(|i|i.id==id).cloned(){match action.as_str(){"paste"=>self.copy(ctx,&item,None,true),"copy"=>self.copy(ctx,&item,None,false),"edit"=>self.open_edit(&id),"delete"=>self.delete_confirm(vec![id.clone()]),"pin"=>{if self.show_pins(&id){self.unpin(&id);}else{self.pin(&id);}},_=>{}}self.menu_note=None;}}
@@ -646,7 +651,7 @@ impl KuaiTie {
         let p=view::palette(self.dark);
         if self.show_help{
             let mut open=self.show_help;let mut apply_hotkey=false;
-            egui::Window::new("KuaiTie 快捷键与设置").open(&mut open).collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
+            egui::Window::new("KuaiTie 快捷键与设置").collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
                 ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("全局热键唤出并聚焦搜索（默认 Ctrl+Alt+Space）；再按一次隐藏。");
                 ui.label("Enter：复制选中记录并发送 Ctrl+V；Esc：清除搜索或隐藏窗口。");
                 ui.label("↑ ↓ ← →：切换记录；Ctrl+C：仅复制，不自动粘贴；双击：执行粘贴。");
@@ -655,7 +660,7 @@ impl KuaiTie {
                 ui.label("标签置顶：进入具体标签，右键或点击右侧图钉。标签下仅一条置顶且全部置顶时，从外部唤出不搜索直接粘贴。");
                 ui.separator();ui.label(RichText::new("全局热键").strong().size(15.0));
                 ui.horizontal(|ui|{ui.add(TextEdit::singleline(&mut self.hotkey_input).hint_text("Ctrl+Alt+Space").desired_width(190.0));if ui.button("应用").clicked(){apply_hotkey=true;}});
-                ui.label(RichText::new("格式：Ctrl / Alt / Shift + 字母、F1–F24 或 Space；仅当 KuaiTie 运行时生效。").size(12.0).color(p.muted));
+                ui.label(RichText::new("格式：Ctrl / Alt / Shift + 字母、F1–F12 或 Space；仅当 KuaiTie 运行时生效。").size(12.0).color(p.muted));
                 ui.checkbox(&mut self.settings.hide_on_copy,"复制后隐藏主窗口，返回之前使用的应用");ui.checkbox(&mut self.settings.auto_paste,"执行粘贴时发送 Ctrl+V（物理按住修饰键时跳过注入）");
                 ui.separator();ui.label(RichText::new("隐私与迁移").strong().size(15.0));ui.label("不需要登录、联网或 uTools。数据文件位于本地数据目录；导入只读取指定 JSON 与图片附件。");ui.label("文本条目以纯文本显示，图片只解码 PNG / JPEG。备份中的删除墓碑作为历史保留，不显示为记录。");
                 if ui.button("关闭").clicked(){open=false;}
@@ -690,7 +695,7 @@ impl eframe::App for KuaiTie{
         self.load_textures(ctx);
         self.keyboard(ctx);
         let p=view::palette(self.dark);
-        Frame::new().fill(p.bg).inner_margin(Margin::same(0)).show(ctx,|ui|{
+        egui::CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0))).show(ctx,|ui|{
             egui::TopBottomPanel::top("kuaite-topbar").frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14,10))).show_inside(ui,|ui|self.toolbar(ctx,ui));
             egui::SidePanel::left("kuaite-sidebar").resizable(true).default_width(182.0).width_range(148.0..=310.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10,8))).show_inside(ui,|ui|{
                 ui.horizontal(|ui|{
@@ -703,7 +708,7 @@ impl eframe::App for KuaiTie{
                 });
                 ui.add_space(3.0);ui.separator();ui.add_space(4.0);
                 self.sidebar(ui);
-                ui.with_layout(Layout::bottom_up(Align::Left),|ui|{
+                ui.with_layout(Layout::bottom_up(Align::Min),|ui|{
                     ui.label(RichText::new(format!("{} 条 · {} 个标签",self.items.len(),self.tags.len())).size(11.0).color(p.muted)).on_hover_text("本地 SQLite 存储 · 独立于 uTools");
                     if ui.add(egui::Button::new(RichText::new("本地资料库  ›").size(11.5).color(p.muted)).frame(false)).on_hover_text("数据完整性检查与回收信息").clicked(){self.view=if self.view==ViewMode::Trash{ViewMode::Normal}else{ViewMode::Trash};self.scroll_reset=true;}
                     ui.add_space(2.0);

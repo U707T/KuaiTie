@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:png", "dep:chrono"]
-logic = ["dep:eframe", "dep:png", "kuaitie-core/rusqlite"]
+desktop = ["dep:eframe", "dep:arboard", "dep:global-hotkey", "dep:rfd", "dep:image", "dep:windows-sys", "kuaitie-core/rusqlite", "dep:chrono"]
+logic = ["dep:eframe", "kuaitie-core/rusqlite"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,7 +26,6 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"], optional = true }
 global-hotkey = { version = "0.7.0", optional = true }
 rfd = { version = "0.15.4", default-features = false, optional = true }
-png = { version = "0.17.16", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
 windows-sys = { version = "0.59.0", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"], optional = true }
 

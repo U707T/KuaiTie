@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 #[allow(unused_imports)]
 use kuaitie_core::{Item, Tag};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const PAGE: usize = 12;
@@ -34,7 +34,7 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         use egui::{FontId, TextStyle};
-        s.text_styles = HashMap::from([
+        s.text_styles = BTreeMap::from([
             (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
             (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
@@ -59,14 +59,14 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
         let p=palette(is_dark);
         let mut v=if is_dark {egui::Visuals::dark()} else {egui::Visuals::light()};
         v.panel_fill=p.bg; v.window_fill=p.card; v.extreme_bg_color=p.input; v.faint_bg_color=p.input;
-        v.window_stroke=Stroke::new(1.0,p.line); v.override_text_color=Some(p.text);
-        v.selection.bg_fill=p.accent.gamma_multiply(0.38); v.selection.stroke=Stroke::new(1.0,p.accent);
+        v.window_stroke=Stroke::new(1.0_f32,p.line); v.override_text_color=Some(p.text);
+        v.selection.bg_fill=p.accent.gamma_multiply(0.38); v.selection.stroke=Stroke::new(1.0_f32,p.accent);
         v.hyperlink_color=p.accent;
         v.widgets.noninteractive.bg_fill=p.card; v.widgets.noninteractive.weak_bg_fill=p.card;
-        v.widgets.noninteractive.bg_stroke=Stroke::new(1.0,p.line); v.widgets.noninteractive.fg_stroke=Stroke::new(1.0,p.text);
-        v.widgets.inactive.bg_fill=p.input; v.widgets.inactive.weak_bg_fill=p.input; v.widgets.inactive.bg_stroke=Stroke::new(1.0,p.line); v.widgets.inactive.fg_stroke=Stroke::new(1.0,p.text);
-        v.widgets.hovered.bg_fill=p.tag_hover; v.widgets.hovered.weak_bg_fill=p.tag_hover; v.widgets.hovered.bg_stroke=Stroke::new(1.0,p.accent); v.widgets.hovered.fg_stroke=Stroke::new(1.0,p.text);
-        v.widgets.active.bg_fill=p.accent; v.widgets.active.weak_bg_fill=p.accent; v.widgets.active.bg_stroke=Stroke::new(1.0,p.accent); v.widgets.active.fg_stroke=Stroke::new(1.0,p.on_accent);
+        v.widgets.noninteractive.bg_stroke=Stroke::new(1.0_f32,p.line); v.widgets.noninteractive.fg_stroke=Stroke::new(1.0_f32,p.text);
+        v.widgets.inactive.bg_fill=p.input; v.widgets.inactive.weak_bg_fill=p.input; v.widgets.inactive.bg_stroke=Stroke::new(1.0_f32,p.line); v.widgets.inactive.fg_stroke=Stroke::new(1.0_f32,p.text);
+        v.widgets.hovered.bg_fill=p.tag_hover; v.widgets.hovered.weak_bg_fill=p.tag_hover; v.widgets.hovered.bg_stroke=Stroke::new(1.0_f32,p.accent); v.widgets.hovered.fg_stroke=Stroke::new(1.0_f32,p.text);
+        v.widgets.active.bg_fill=p.accent; v.widgets.active.weak_bg_fill=p.accent; v.widgets.active.bg_stroke=Stroke::new(1.0_f32,p.accent); v.widgets.active.fg_stroke=Stroke::new(1.0_f32,p.on_accent);
         for w in [&mut v.widgets.noninteractive,&mut v.widgets.inactive,&mut v.widgets.hovered,&mut v.widgets.active,&mut v.widgets.open] { w.corner_radius=CornerRadius::same(6); w.expansion=0.0; }
         ctx.set_visuals_of(if is_dark {Theme::Dark} else {Theme::Light},v);
     }
@@ -144,7 +144,7 @@ pub fn copy_feedback(_text:&str,ok:bool)->(String,Color32){(if ok{"已复制"}el
 /// Custom note card, used with either SQLite data or synthetic preview data.
 pub struct CardState<'a>{pub selected:bool,pub pinned:bool,pub batch:bool,pub checked:bool,pub palette:Palette,pub _marker:std::marker::PhantomData<&'a Item>}
 pub struct CardResponse {pub clicked:bool,pub double_clicked:bool,pub toggled:bool,pub copy_line:Option<String>,pub open_image:bool}
-pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashMap<String,egui::TextureHandle>,code_cache:&mut HashMap<String,Arc<Galley>>)->CardResponse{
+pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&std::collections::HashMap<String,egui::TextureHandle>,code_cache:&mut std::collections::HashMap<String,Arc<Galley>>)->CardResponse{
     let p=state.palette;
     let mut response=CardResponse{clicked:false,double_clicked:false,toggled:false,copy_line:None,open_image:false};
     ui.horizontal(|ui|{
@@ -170,7 +170,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
             };
             let desired=Vec2::new(avail,height);
             let sense=if state.batch {Sense::click()}else{Sense::click_and_drag()};
-            let (rect,response)=ui.allocate_exact_size(desired,sense);
+            let (rect,_card_response)=ui.allocate_exact_size(desired,sense);
             let painter=ui.painter_at(rect);
             if item.kind=="image"{
                 if let Some(tex)=textures.get(&item.image_digest){
@@ -200,7 +200,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
             }
             if !item.remark.is_empty(){
                 let sep_y=rect.bottom()-27.0;
-                painter.line_segment([egui::pos2(rect.left()+10.0,sep_y),egui::pos2(rect.right()-10.0,sep_y)],Stroke::new(1.0,p.line));
+                painter.line_segment([egui::pos2(rect.left()+10.0,sep_y),egui::pos2(rect.right()-10.0,sep_y)],Stroke::new(1.0_f32,p.line));
                 let remark=truncate_chars(&item.remark,80);
                 let clipped=painter.with_clip_rect(Rect::from_min_max(egui::pos2(rect.left()+1.0,sep_y),egui::pos2(rect.right()-1.0,rect.bottom())));
                 clipped.text(egui::pos2(rect.left()+10.0,sep_y+5.0),Align2::LEFT_TOP,remark,font(12.0),p.muted);
@@ -208,7 +208,7 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
             if state.pinned{
                 let badge=Rect::from_min_size(egui::pos2(rect.right()-40.0,rect.top()+4.0),Vec2::new(34.0,20.0));
                 painter.rect_filled(badge,CornerRadius::same(4),p.card);
-                painter.rect_stroke(badge,CornerRadius::same(4),Stroke::new(1.0,AMBER),egui::StrokeKind::Inside);
+                painter.rect_stroke(badge,CornerRadius::same(4),Stroke::new(1.0_f32,AMBER),egui::StrokeKind::Inside);
                 painter.text(badge.center(),Align2::CENTER_CENTER,"置顶",font(11.0),AMBER);
             }
             response
@@ -217,16 +217,16 @@ pub fn note_card(ui:&mut egui::Ui,item:&Item,state:CardState<'_>,textures:&HashM
         response.clicked|=inner.clicked();
         response.double_clicked|=inner.double_clicked();
         // Draw the focus ring outside the content so it never covers text.
-        let stroke=Stroke::new(2.0,bg);
+        let stroke=Stroke::new(2.0_f32,bg);
         ui.painter().rect_stroke(inner.rect.expand(1.0),CornerRadius::same(6),stroke,egui::StrokeKind::Outside);
     });
     response
 }
 
 pub fn badge(ui:&mut egui::Ui,text:&str,color:Color32){egui::Frame::new().fill(color.gamma_multiply(0.13)).corner_radius(CornerRadius::same(5)).inner_margin(Margin::symmetric(7,3)).show(ui,|ui|{ui.label(RichText::new(text).size(12.0).color(color));});}
-pub fn status_banner(ui:&mut egui::Ui,title:&str,detail:&str,p:Palette){egui::Frame::new().fill(p.accent.gamma_multiply(0.09)).stroke(Stroke::new(1.0,p.accent.gamma_multiply(0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(16,12)).show(ui,|ui|{ui.label(RichText::new(title).strong().size(15.0));ui.add_space(2.0);ui.label(RichText::new(detail).size(12.5).color(p.muted));});}
+pub fn status_banner(ui:&mut egui::Ui,title:&str,detail:&str,p:Palette){egui::Frame::new().fill(p.accent.gamma_multiply(0.09)).stroke(Stroke::new(1.0_f32,p.accent.gamma_multiply(0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(16,12)).show(ui,|ui|{ui.label(RichText::new(title).strong().size(15.0));ui.add_space(2.0);ui.label(RichText::new(detail).size(12.5).color(p.muted));});}
 
 pub fn chip(ui:&mut egui::Ui,text:&str,color:Color32)->egui::Response{
-    let b=egui::Button::new(RichText::new(text).size(12.0).color(color)).fill(color.gamma_multiply(0.09)).stroke(Stroke::new(1.0,color.gamma_multiply(0.28))).corner_radius(CornerRadius::same(5)).min_size(Vec2::new(0.0,24.0));
+    let b=egui::Button::new(RichText::new(text).size(12.0).color(color)).fill(color.gamma_multiply(0.09)).stroke(Stroke::new(1.0_f32,color.gamma_multiply(0.28))).corner_radius(CornerRadius::same(5)).min_size(Vec2::new(0.0,24.0));
     ui.add(b)
 }

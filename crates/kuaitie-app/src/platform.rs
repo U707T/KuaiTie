@@ -55,13 +55,17 @@ impl Hotkey {
     pub fn register(&mut self, label: &str) -> Result<()> {
         let chord = crate::hotkeys::parse(label).ok_or_else(|| anyhow!("热键格式无效"))?;
         if !chord.ctrl && !chord.alt && !chord.shift { bail!("热键需要 Ctrl、Alt 或 Shift 修饰键"); }
-        let hk = global_hotkey::hotkey::HotKey::new(Some(global_hotkey::hotkey::Modifiers::new(chord.ctrl,chord.alt,chord.shift,false)), match chord.key {
+        let code = match chord.key {
             crate::hotkeys::Key::Space => global_hotkey::hotkey::Code::Space,
-            crate::hotkeys::Key::Char(c) => global_hotkey::hotkey::Code::from(format!("Key{}",c.to_ascii_uppercase()).as_str()),
-            crate::hotkeys::Key::F(n) => global_hotkey::hotkey::Code::from(format!("F{n}").as_str()),
-        });
+            crate::hotkeys::Key::Char(c) => match c.to_ascii_uppercase() {
+                'A'=>global_hotkey::hotkey::Code::KeyA,'B'=>global_hotkey::hotkey::Code::KeyB,'C'=>global_hotkey::hotkey::Code::KeyC,'D'=>global_hotkey::hotkey::Code::KeyD,'E'=>global_hotkey::hotkey::Code::KeyE,'F'=>global_hotkey::hotkey::Code::KeyF,'G'=>global_hotkey::hotkey::Code::KeyG,'H'=>global_hotkey::hotkey::Code::KeyH,'I'=>global_hotkey::hotkey::Code::KeyI,'J'=>global_hotkey::hotkey::Code::KeyJ,'K'=>global_hotkey::hotkey::Code::KeyK,'L'=>global_hotkey::hotkey::Code::KeyL,'M'=>global_hotkey::hotkey::Code::KeyM,'N'=>global_hotkey::hotkey::Code::KeyN,'O'=>global_hotkey::hotkey::Code::KeyO,'P'=>global_hotkey::hotkey::Code::KeyP,'Q'=>global_hotkey::hotkey::Code::KeyQ,'R'=>global_hotkey::hotkey::Code::KeyR,'S'=>global_hotkey::hotkey::Code::KeyS,'T'=>global_hotkey::hotkey::Code::KeyT,'U'=>global_hotkey::hotkey::Code::KeyU,'V'=>global_hotkey::hotkey::Code::KeyV,'W'=>global_hotkey::hotkey::Code::KeyW,'X'=>global_hotkey::hotkey::Code::KeyX,'Y'=>global_hotkey::hotkey::Code::KeyY,'Z'=>global_hotkey::hotkey::Code::KeyZ,'0'=>global_hotkey::hotkey::Code::Digit0,'1'=>global_hotkey::hotkey::Code::Digit1,'2'=>global_hotkey::hotkey::Code::Digit2,'3'=>global_hotkey::hotkey::Code::Digit3,'4'=>global_hotkey::hotkey::Code::Digit4,'5'=>global_hotkey::hotkey::Code::Digit5,'6'=>global_hotkey::hotkey::Code::Digit6,'7'=>global_hotkey::hotkey::Code::Digit7,'8'=>global_hotkey::hotkey::Code::Digit8,'9'=>global_hotkey::hotkey::Code::Digit9,_=>bail!("不支持的热键字母或数字"),
+            },
+            crate::hotkeys::Key::F(n) => match n {1=>global_hotkey::hotkey::Code::F1,2=>global_hotkey::hotkey::Code::F2,3=>global_hotkey::hotkey::Code::F3,4=>global_hotkey::hotkey::Code::F4,5=>global_hotkey::hotkey::Code::F5,6=>global_hotkey::hotkey::Code::F6,7=>global_hotkey::hotkey::Code::F7,8=>global_hotkey::hotkey::Code::F8,9=>global_hotkey::hotkey::Code::F9,10=>global_hotkey::hotkey::Code::F10,11=>global_hotkey::hotkey::Code::F11,12=>global_hotkey::hotkey::Code::F12,_=>bail!("全局热键支持 F1–F12")},
+        };
+        let modifiers=global_hotkey::hotkey::Modifiers::empty() | if chord.ctrl {global_hotkey::hotkey::Modifiers::CONTROL} else {global_hotkey::hotkey::Modifiers::empty()} | if chord.alt {global_hotkey::hotkey::Modifiers::ALT} else {global_hotkey::hotkey::Modifiers::empty()} | if chord.shift {global_hotkey::hotkey::Modifiers::SHIFT} else {global_hotkey::hotkey::Modifiers::empty()};
+        let hk = global_hotkey::hotkey::HotKey::new(Some(modifiers), code);
         let mut guard = self.manager.lock().map_err(|_| anyhow!("热键锁失效"))?;
-        if *guard == None { *guard = Some(global_hotkey::GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?); }
+        if guard.is_none() { *guard = Some(global_hotkey::GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?); }
         let mgr = guard.as_ref().unwrap();
         if let Some(old) = self.current { let _=mgr.unregister(old); }
         self.current=None; self.id=None;
