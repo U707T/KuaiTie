@@ -46,35 +46,53 @@ fn main() -> anyhow::Result<()> {
         let app_icon =
             eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/kuaitie.png"))
                 .map_err(|e| anyhow::anyhow!("应用图标无效：{e}"))?;
-        let options = eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_title("KuaiTie · 快贴")
-                .with_inner_size([1000.0, 680.0])
-                .with_min_inner_size([720.0, 480.0])
-                .with_icon(app_icon),
-            ..Default::default()
+        // Virtual/remote display adapters (common on laptops driven through a
+        // remote-desktop tool) can accept an OpenGL context and then present
+        // nothing, leaving a white window. Prefer the wgpu backend there and
+        // fall back to OpenGL if wgpu cannot start; KUAITE_RENDERER=glow|wgpu
+        // forces one backend for troubleshooting.
+        let forced = std::env::var("KUAITE_RENDERER").unwrap_or_default();
+        let prefer_wgpu = forced != "glow";
+        let make_options = |renderer: eframe::Renderer, icon: eframe::egui::IconData| {
+            eframe::NativeOptions {
+                viewport: eframe::egui::ViewportBuilder::default()
+                    .with_title("KuaiTie · 快贴")
+                    .with_inner_size([1000.0, 680.0])
+                    .with_min_inner_size([720.0, 480.0])
+                    .with_icon(icon),
+                renderer,
+                ..Default::default()
+            }
         };
         if std::env::var_os("KUAITE_BARE").is_some() {
-            let bare_options = eframe::NativeOptions {
-                viewport: eframe::egui::ViewportBuilder::default()
-                    .with_title("KuaiTie bare")
-                    .with_inner_size([900.0, 600.0]),
-                ..Default::default()
-            };
             eframe::run_native(
                 "KuaiTie bare",
-                bare_options,
+                make_options(eframe::Renderer::Glow, app_icon.clone()),
                 Box::new(|_cc| Ok(Box::new(BareApp))),
             )
             .map_err(|e| anyhow::anyhow!("裸界面启动失败：{e}"))?;
             return Ok(());
         }
-        eframe::run_native(
+        let preferred = if prefer_wgpu { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
+        let first = eframe::run_native(
             "KuaiTie",
-            options,
-            Box::new(|cc| Ok(Box::new(ui::KuaiTie::new(cc, args)?))),
-        )
-        .map_err(|e| anyhow::anyhow!("桌面启动失败：{e}"))?;
+            make_options(preferred, app_icon.clone()),
+            Box::new(|cc| Ok(Box::new(ui::KuaiTie::new(cc, args.clone())?))),
+        );
+        if let Err(err) = first {
+            if prefer_wgpu {
+                // Retry once with OpenGL so a driver without a usable DX12
+                // adapter still gets a window.
+                eframe::run_native(
+                    "KuaiTie",
+                    make_options(eframe::Renderer::Glow, app_icon),
+                    Box::new(|cc| Ok(Box::new(ui::KuaiTie::new(cc, args.clone())?))),
+                )
+                .map_err(|e| anyhow::anyhow!("桌面启动失败（wgpu: {err}；glow: {e}）"))?;
+            } else {
+                return Err(anyhow::anyhow!("桌面启动失败：{err}"));
+            }
+        }
     }
     #[cfg(not(feature = "desktop"))]
     {
