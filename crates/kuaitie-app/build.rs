@@ -7,7 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/kuaitie.png");
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let input = File::open("assets/kuaitie.png").expect("brand icon");
+    let input = File::open("../../assets/kuaitie.png").expect("brand icon");
     let mut decoder = png::Decoder::new(std::io::BufReader::new(input));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().expect("valid PNG");

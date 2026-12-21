@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|x| x == "--version") { println!("KuaiTie {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
-        let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/kuaitie.png"))
+        let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/kuaitie.png"))
             .map_err(|e| anyhow::anyhow!("应用图标无效：{e}"))?;
         let options = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
