@@ -43,12 +43,12 @@
 
 下载后的 SHA-256：
 
-以最终提交（`2894f12`，真实数据兼容修复之后）的 run 50878840460 制品为准：
+以最终提交（`84f0ca3`）的 run [50895534049](https://github.com/U707T/KuaiTie/actions/runs/50895534049) 制品为准：
 
 ```text
-86BFC09D59088391A7F3FA1CCE7ABF183E55450D39A957D1FA9F58D81246CC81  KuaiTie-windows-x64.zip
-73150782D947E6DAFB873EE1A2D5D523866BDBECC855B19500FACC31199488E7  KuaiTie.exe
-BE7945F3281732CD08BE8E84F1F0074D3F7F4586C3DDECBDC90043682A28B507  kuaitie-cli.exe
+84CCF579A765681775C382F9F360FEFBE96B3ECE1D5E5A9B33492249E310F1B4  KuaiTie-windows-x64.zip
+DDAABBA1C04DFBBE0A68C5F8526D4C7B55F395CECB8466942B26E8CE80E160C6  KuaiTie.exe（28,876,800 B）
+1590BDC87DE93D605977AE699579D37696F53A18F36CF092615C872CB980C17E  kuaitie-cli.exe（2,319,872 B）
 ```
 
 ## 4. 本地端到端验收（使用上面下载的制品）
@@ -102,6 +102,17 @@ export --sqlite：items 16715 / tags 13581 / integrity_check = ok
 ### 4.3 环境备注
 
 本机把制品解压到仓库内 `dist/expanded/` 时，该目录继承了工作区的一条 `Everyone:(DENY)` 访问控制项，导致任何进程都无法在其中新建子目录（`os error 5`）。同一 ZIP 解压到 `%TEMP%` 后一切正常，因此这是本机目录权限现象，不是程序缺陷。**交付 ZIP 请解压到可写的普通目录**（例如 `D:\Apps\KuaiTie`）。
+
+### 4.4 窗口显示：本机无法用截图判定
+
+在这台机器上（当前桌面由虚拟显示适配器 `GameViewer Virtual Display` / `OrayIddDriver` 驱动），对 KuaiTie 窗口做 GDI 截屏或 `PrintWindow` 都只得到白色客户区；同一时刻截取 Firefox 窗口正常（9,418 种颜色），说明截屏链路本身可用。为区分“应用没画”与“驱动没合成”，我临时加过一个**只有一行文字的裸 eframe 窗口**和**整屏红色矩形**做对照：两者同样截出白色，因此这是该虚拟显示下的呈现/合成问题，不能据此判定应用界面异常。相关一次性调试代码已在提交 `6a64841` 前移除。
+
+期间顺带确认并修掉两个真实缺陷：
+
+1. 应用原为 console 子系统，双击会多出一个黑色控制台窗口 → 改为 `windows_subsystem = "windows"`，并让 `--version` 通过 `AttachConsole` 输出到调用方终端；
+2. 渲染后端改为**优先 wgpu（DX12）、失败自动回退 OpenGL**，可用 `KUAITE_RENDERER=glow|wgpu` 强制指定，便于在远程/虚拟显示环境里切换。
+
+界面视觉验收需要在**物理显示器**（或在远程工具里关闭虚拟显示适配器后）进行；其余行为均已由测试与 CLI 端到端覆盖。
 
 ## 5. 已由自动化覆盖的行为
 

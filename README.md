@@ -50,6 +50,10 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 
 详见 [验收记录](docs/VERIFICATION.md)。
 
+## 显示与排障
+
+应用的界面渲染在后端可用时优先使用 wgpu（DirectX 12），启动失败会自动回退 OpenGL；远程桌面或虚拟显示适配器下若出现白屏，可用 `set KUAITE_RENDERER=glow` 或 `set KUAITE_RENDERER=wgpu` 强制指定后端再启动。发布版为 Windows GUI 子系统程序，不会额外弹出控制台窗口；`KuaiTie.exe --version` 会尝试附着到调用方终端输出。
+
 ## 隐私与凭据
 
 仓库仅包含代码、开放许可字体、图标、合成测试样例生成器，以及 `reference/` 下原插件的公开脚本（只作行为参考，不在 MIT 授权范围内，也不进入构建或发布产物）。真实备份、数据库、使用记录、图片及任何 Token 都不进入 Git。应用没有网络客户端或分析 SDK。字体与许可见 `assets/`。
