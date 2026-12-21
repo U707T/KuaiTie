@@ -345,13 +345,65 @@ impl Engine {
         self.replace_from(snap,&data)
     }
     fn replace_from(&mut self,snap:Snapshot,data:&HashMap<String,Vec<u8>>)->Result<ImportReport>{
-        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for t in ["item_tags","tag_pins","tag_pin_items","usage_log","deleted_items","deleted_tags","tags","attachments","items","fts_items"] { tx.execute(&format!("DELETE FROM {t}"),[])?; }
+        let previous=self.snapshot()?;
+        let dir=self.root.join("attachments"); fs::create_dir_all(&dir)?;
+        let mut staged:Vec<(PathBuf,PathBuf)>=Vec::new();
+        let mut published:Vec<PathBuf>=Vec::new();
         for a in &snap.attachments {
-            let bytes=data.get(&a.digest).ok_or_else(|| anyhow!("缺少附件字节"))?;
+            let bytes=data.get(&a.digest).ok_or_else(||anyhow!("缺少附件字节"))?;
             if bytes.len() as u64 != a.bytes || sha256(bytes)!=a.sha256 { bail!("导入过程中附件校验失败"); }
-            tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,?)",params![a.digest,a.mime,a.bytes as i64,a.sha256,a.rev])?;
+            let dest=self.attachment_file(&a.digest);
+            if dest.exists() {
+                let existing=fs::read(&dest)?;
+                if sha256(&existing)!=a.sha256 { bail!("已有附件与备份摘要不一致，停止导入并保留原数据"); }
+            } else {
+                let tmp=dir.join(format!("{}.importing",a.digest));
+                fs::write(&tmp,bytes)?;
+                staged.push((tmp,dest));
+            }
         }
+        let commit_result=(||->Result<()>{
+            let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for t in ["item_tags","tag_pins","usage_log","deleted_items","deleted_tags","tags","attachments","items","fts_items"] { tx.execute(&format!("DELETE FROM {t}"),[])?; }
+            for a in &snap.attachments { tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,?)",params![a.digest,a.mime,a.bytes as i64,a.sha256,a.rev])?; }
+            for t in &snap.tags { tx.execute("INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)",params![t.code,t.name,t.explain,t.icon,t.rev])?; }
+            for i in &snap.items {
+                tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![i.id,i.kind,i.content,i.remark,i.content_type,i.code_lang,i.created_ms,i.rev,i.image_digest,i.image_mime,i.image_bytes as i64])?;
+                for (rank,t) in i.tags.iter().enumerate() { tx.execute("INSERT INTO item_tags(item_id,tag_code,rank) VALUES(?,?,?)",params![i.id,t,rank as i64])?; }
+                tx.execute("INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",params![i.id,i.content,i.remark])?;
+            }
+            for u in &snap.usage { tx.execute("INSERT INTO usage_log(item_id,count,use_at_ms,rev) VALUES(?,?,?,?)",params![u.item_id,u.count,u.use_at_ms,u.rev])?; }
+            for d in &snap.deleted_items { tx.execute("INSERT INTO deleted_items(id) VALUES(?)",params![d])?; }
+            for d in &snap.deleted_tags { tx.execute("INSERT INTO deleted_tags(id) VALUES(?)",params![d])?; }
+            tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('imported_at',?)",params![now_ms().to_string()])?;
+            tx.commit()?; Ok(())
+        })();
+        if let Err(err)=commit_result {
+            for (tmp,_) in &staged { let _=fs::remove_file(tmp); }
+            return Err(err);
+        }
+        for (tmp,dest) in &staged {
+            if let Err(err)=fs::rename(tmp,dest) {
+                // A failed publish restores the previous database snapshot;
+                // uncommitted-to-disk new blobs are removed. Content-addressed
+                // names are never overwritten.
+                for done in &published { let _=fs::remove_file(done); }
+                for (tmp,_) in &staged { let _=fs::remove_file(tmp); }
+                let rollback=self.restore_snapshot(previous,&data);
+                return Err(anyhow!("发布附件失败：{err}；回滚{}",if rollback.is_ok(){"成功"}else{"未完成，请使用导入前备份"}));
+            }
+            published.push(dest.clone());
+        }
+        let mut warnings=Vec::new();
+        let unreferenced=snap.attachments.len()-snap.items.iter().filter(|i|i.kind=="image").map(|i|i.image_digest.clone()).collect::<HashSet<_>>().len();
+        if unreferenced>0 { warnings.push(format!("保留了 {unreferenced} 个未被条目引用的原始附件")); }
+        if !snap.deleted_items.is_empty() || !snap.deleted_tags.is_empty() { warnings.push("原备份的删除墓碑已保留在独立历史表里，不作为存活条目展示".into()); }
+        Ok(ImportReport{counts:self.counts()?,warnings})
+    }
+    fn restore_snapshot(&mut self,snap:Snapshot,_data:&HashMap<String,Vec<u8>>)->Result<()>{
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for t in ["item_tags","tag_pins","usage_log","deleted_items","deleted_tags","tags","attachments","items","fts_items"] { tx.execute(&format!("DELETE FROM {t}"),[])?; }
+        for a in &snap.attachments { tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,?)",params![a.digest,a.mime,a.bytes as i64,a.sha256,a.rev])?; }
         for t in &snap.tags { tx.execute("INSERT INTO tags(code,name,explain,icon,rev) VALUES(?,?,?,?,?)",params![t.code,t.name,t.explain,t.icon,t.rev])?; }
         for i in &snap.items {
             tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![i.id,i.kind,i.content,i.remark,i.content_type,i.code_lang,i.created_ms,i.rev,i.image_digest,i.image_mime,i.image_bytes as i64])?;
@@ -361,25 +413,9 @@ impl Engine {
         for u in &snap.usage { tx.execute("INSERT INTO usage_log(item_id,count,use_at_ms,rev) VALUES(?,?,?,?)",params![u.item_id,u.count,u.use_at_ms,u.rev])?; }
         for d in &snap.deleted_items { tx.execute("INSERT INTO deleted_items(id) VALUES(?)",params![d])?; }
         for d in &snap.deleted_tags { tx.execute("INSERT INTO deleted_tags(id) VALUES(?)",params![d])?; }
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('imported_at',?)",params![now_ms().to_string()])?;
-        tx.commit()?;
-        // Content-addressed files are staged first, then renamed. An existing
-        // identical file is shared, not overwritten. Unreferenced backup blobs
-        // are retained too, as are legacy tombstones.
-        let dir=self.root.join("attachments"); fs::create_dir_all(&dir)?;
-        for (digest,bytes) in data {
-            let dest=self.attachment_file(digest);
-            if dest.exists() { let old=fs::read(&dest)?; if sha256(&old)!=sha256(bytes) { bail!("附件摘要碰撞或已有文件损坏"); } continue; }
-            let tmp=dir.join(format!("{digest}.importing"));
-            fs::write(&tmp,bytes)?;
-            fs::rename(&tmp,&dest)?;
-        }
-        let mut warnings=Vec::new();
-        let unreferenced=snap.attachments.len()-snap.items.iter().filter(|i|i.kind=="image").map(|i|i.image_digest.clone()).collect::<HashSet<_>>().len();
-        if unreferenced>0 { warnings.push(format!("保留了 {unreferenced} 个未被条目引用的原始附件")); }
-        if !snap.deleted_items.is_empty() || !snap.deleted_tags.is_empty() { warnings.push("原备份的删除墓碑已保留在独立历史表中，不作为存活条目展示".into()); }
-        Ok(ImportReport{counts:self.counts()?,warnings})
+        tx.commit()?; Ok(())
     }
+
     pub fn snapshot(&self)->Result<Snapshot>{
         let mut st=self.conn.prepare("SELECT i.id,i.kind,i.content,i.remark,i.content_type,i.code_lang,i.created_ms,i.rev,i.image_digest,i.image_mime,i.image_bytes,COALESCE(u.count,0),COALESCE(u.use_at_ms,0) FROM items i LEFT JOIN usage_log u ON u.item_id=i.id ORDER BY i.created_ms DESC,i.id ASC")?;
         let mut items=st.query_map([],|r|Ok(Item{id:r.get(0)?,kind:r.get(1)?,content:r.get(2)?,remark:r.get(3)?,content_type:r.get(4)?,code_lang:r.get(5)?,created_ms:r.get(6)?,rev:r.get(7)?,image_digest:r.get(8)?,image_mime:r.get(9)?,image_bytes:r.get::<_,i64>(10)? as u64,tags:Vec::new(),use_count:r.get(11)?,last_used_ms:r.get(12)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -481,8 +517,8 @@ impl Engine {
         if let Some(digest)=remove_digest { let _=fs::remove_file(self.attachment_file(&digest)); }
         self.get_item(id)?.ok_or_else(||anyhow!("编辑记录丢失"))
     }
-    /// Convert a text note to an image or replace its image. The new blob is
-    /// written before commit; the old one is collected only if unreferenced.
+    /// Convert a text note to an image or replace its image. A new blob is
+    /// staged before commit and removed if the SQL update fails.
     pub fn update_image_item(&self,id:&str,bytes:&[u8],mime:&str,remark:&str,tags:&[String])->Result<Item>{
         let old=self.get_item(id)?.ok_or_else(||anyhow!("记录不存在"))?;
         if !valid_mime(mime){bail!("只支持 png、jpg 图片文件");}
