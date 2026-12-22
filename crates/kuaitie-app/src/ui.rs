@@ -1480,11 +1480,8 @@ impl KuaiTie {
             if hwnd != 0 {
                 crate::platform::window::show(hwnd, true);
                 crate::platform::window::focus(hwnd);
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
-        #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.quick_center_pending = true;
         ctx.request_repaint();
@@ -1504,16 +1501,16 @@ impl KuaiTie {
             if hwnd != 0 {
                 crate::platform::window::show(hwnd, self.window_pinned);
                 crate::platform::window::focus(hwnd);
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
-        #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_visible = false;
+        // Keep a hidden search TextEdit from scheduling its blinking-cursor
+        // repaint loop while the main HWND is parked in the tray.
+        ctx.memory_mut(|memory| memory.stop_text_input());
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::Normal,
         ));
@@ -1522,9 +1519,10 @@ impl KuaiTie {
             let hwnd = crate::platform::window::main();
             if hwnd != 0 {
                 crate::platform::window::hide(hwnd);
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
+            // Keep winit's viewport state aligned with the native SW_HIDE call;
+            // the native wrapper still performs the actual hide/show operation.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

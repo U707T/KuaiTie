@@ -40,13 +40,14 @@ fn main() -> anyhow::Result<()> {
         let app_icon =
             eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/kuaitie.png"))
                 .map_err(|e| anyhow::anyhow!("应用图标无效：{e}"))?;
-        // Virtual/remote display adapters (common on laptops driven through a
-        // remote-desktop tool) can accept an OpenGL context and then present
-        // nothing, leaving a white window. Prefer the wgpu backend there and
-        // fall back to OpenGL if wgpu cannot start; KUAITE_RENDERER=glow|wgpu
-        // forces one backend for troubleshooting.
+        // OpenGL keeps the usual desktop working set smaller. Virtual/remote
+        // display adapters can accept a GL context and then present nothing;
+        // for those, wgpu remains the automatic fallback and either backend
+        // can be forced with KUAITE_RENDERER=glow|wgpu.
         let forced = std::env::var("KUAITE_RENDERER").unwrap_or_default();
-        let prefer_wgpu = forced != "glow";
+        let prefer_wgpu = forced.eq_ignore_ascii_case("wgpu");
+        let forced_backend = forced.eq_ignore_ascii_case("wgpu")
+            || forced.eq_ignore_ascii_case("glow");
         let make_options =
             |renderer: eframe::Renderer, icon: eframe::egui::IconData| eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
@@ -69,15 +70,15 @@ fn main() -> anyhow::Result<()> {
             Box::new(|cc| Ok(Box::new(ui::KuaiTie::new(cc, args.clone())?))),
         );
         if let Err(err) = first {
-            if prefer_wgpu {
-                // Retry once with OpenGL so a driver without a usable DX12
-                // adapter still gets a window.
+            if !forced_backend {
+                // OpenGL is the lower-memory default. Fall back to wgpu if a
+                // legacy or remote display driver cannot create a GL surface.
                 eframe::run_native(
                     "KuaiTie",
-                    make_options(eframe::Renderer::Glow, app_icon),
+                    make_options(eframe::Renderer::Wgpu, app_icon),
                     Box::new(|cc| Ok(Box::new(ui::KuaiTie::new(cc, args.clone())?))),
                 )
-                .map_err(|e| anyhow::anyhow!("桌面启动失败（wgpu: {err}；glow: {e}）"))?;
+                .map_err(|e| anyhow::anyhow!("桌面启动失败（glow: {err}；wgpu: {e}）"))?;
             } else {
                 return Err(anyhow::anyhow!("桌面启动失败：{err}"));
             }

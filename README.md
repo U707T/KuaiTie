@@ -55,7 +55,7 @@ KuaiTie 是对 uTools「备忘快贴」的独立 Rust 原生重写：本地优�
 
 ## 显示与排障
 
-应用的界面渲染在后端可用时优先使用 wgpu（DirectX 12），启动失败会自动回退 OpenGL；远程桌面或虚拟显示适配器下若出现白屏，可用 `set KUAITE_RENDERER=glow` 或 `set KUAITE_RENDERER=wgpu` 强制指定后端再启动。发布版为 Windows GUI 子系统程序，不会额外弹出控制台窗口；`KuaiTie.exe --version` 会尝试附着到调用方终端输出。
+应用默认使用 OpenGL（Glow）以降低常驻内存；若 OpenGL 无法启动会自动回退到 wgpu（DirectX 12）。远程桌面或虚拟显示适配器下若出现白屏，可用 `set KUAITE_RENDERER=wgpu` 强制使用 wgpu，或用 `set KUAITE_RENDERER=glow` 强制使用 OpenGL 后重启。发布版为 Windows GUI 子系统程序，不会额外弹出控制台窗口；`KuaiTie.exe --version` 会尝试附着到调用方终端输出。
 
 ## 隐私与凭据
 
