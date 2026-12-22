@@ -4,8 +4,6 @@
 
 #[cfg(feature = "desktop")]
 use anyhow::{anyhow, bail, Result};
-#[cfg(feature = "desktop")]
-use std::sync::Mutex;
 
 #[cfg(feature = "desktop")]
 pub enum ClipboardData {
@@ -136,167 +134,269 @@ pub fn paste_foreground() {
 pub fn paste_foreground() {}
 
 #[cfg(feature = "desktop")]
-pub struct Hotkey {
-    manager: Mutex<Option<global_hotkey::GlobalHotKeyManager>>,
-    current: [Option<global_hotkey::hotkey::HotKey>; HOTKEY_SLOTS],
-    ids: [Option<u32>; HOTKEY_SLOTS],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyAction {
+    Search,
+    Add,
 }
 
-/// Slot 0 opens quick search; slot 1 opens the new-note editor.
-#[cfg(feature = "desktop")]
-pub const HOTKEY_SLOTS: usize = 2;
-
-#[cfg(feature = "desktop")]
-fn build_hotkey(label: &str) -> Result<global_hotkey::hotkey::HotKey> {
-    let chord = crate::hotkeys::parse(label).ok_or_else(|| anyhow!("热键格式无效"))?;
-    if !chord.ctrl && !chord.alt && !chord.shift {
-        bail!("热键需要 Ctrl、Alt 或 Shift 修饰键");
-    }
-    let code = match chord.key {
-        crate::hotkeys::Key::Space => global_hotkey::hotkey::Code::Space,
-        crate::hotkeys::Key::Char(c) => match c.to_ascii_uppercase() {
-            'A' => global_hotkey::hotkey::Code::KeyA,
-            'B' => global_hotkey::hotkey::Code::KeyB,
-            'C' => global_hotkey::hotkey::Code::KeyC,
-            'D' => global_hotkey::hotkey::Code::KeyD,
-            'E' => global_hotkey::hotkey::Code::KeyE,
-            'F' => global_hotkey::hotkey::Code::KeyF,
-            'G' => global_hotkey::hotkey::Code::KeyG,
-            'H' => global_hotkey::hotkey::Code::KeyH,
-            'I' => global_hotkey::hotkey::Code::KeyI,
-            'J' => global_hotkey::hotkey::Code::KeyJ,
-            'K' => global_hotkey::hotkey::Code::KeyK,
-            'L' => global_hotkey::hotkey::Code::KeyL,
-            'M' => global_hotkey::hotkey::Code::KeyM,
-            'N' => global_hotkey::hotkey::Code::KeyN,
-            'O' => global_hotkey::hotkey::Code::KeyO,
-            'P' => global_hotkey::hotkey::Code::KeyP,
-            'Q' => global_hotkey::hotkey::Code::KeyQ,
-            'R' => global_hotkey::hotkey::Code::KeyR,
-            'S' => global_hotkey::hotkey::Code::KeyS,
-            'T' => global_hotkey::hotkey::Code::KeyT,
-            'U' => global_hotkey::hotkey::Code::KeyU,
-            'V' => global_hotkey::hotkey::Code::KeyV,
-            'W' => global_hotkey::hotkey::Code::KeyW,
-            'X' => global_hotkey::hotkey::Code::KeyX,
-            'Y' => global_hotkey::hotkey::Code::KeyY,
-            'Z' => global_hotkey::hotkey::Code::KeyZ,
-            '0' => global_hotkey::hotkey::Code::Digit0,
-            '1' => global_hotkey::hotkey::Code::Digit1,
-            '2' => global_hotkey::hotkey::Code::Digit2,
-            '3' => global_hotkey::hotkey::Code::Digit3,
-            '4' => global_hotkey::hotkey::Code::Digit4,
-            '5' => global_hotkey::hotkey::Code::Digit5,
-            '6' => global_hotkey::hotkey::Code::Digit6,
-            '7' => global_hotkey::hotkey::Code::Digit7,
-            '8' => global_hotkey::hotkey::Code::Digit8,
-            '9' => global_hotkey::hotkey::Code::Digit9,
-            _ => bail!("不支持的热键字母或数字"),
-        },
-        crate::hotkeys::Key::F(n) => match n {
-            1 => global_hotkey::hotkey::Code::F1,
-            2 => global_hotkey::hotkey::Code::F2,
-            3 => global_hotkey::hotkey::Code::F3,
-            4 => global_hotkey::hotkey::Code::F4,
-            5 => global_hotkey::hotkey::Code::F5,
-            6 => global_hotkey::hotkey::Code::F6,
-            7 => global_hotkey::hotkey::Code::F7,
-            8 => global_hotkey::hotkey::Code::F8,
-            9 => global_hotkey::hotkey::Code::F9,
-            10 => global_hotkey::hotkey::Code::F10,
-            11 => global_hotkey::hotkey::Code::F11,
-            12 => global_hotkey::hotkey::Code::F12,
-            _ => bail!("全局热键支持 F1–F12"),
-        },
+/// Global shortcuts live on a dedicated message-loop thread. `RegisterHotKey`
+/// delivers `WM_HOTKEY` to that thread's queue, and the thread wakes egui
+/// directly instead of relying on a hidden window being repainted on a timer.
+/// This is what keeps Ctrl+Alt+Space responsive after the main window is closed
+/// to the tray.
+#[cfg(all(feature = "desktop", windows))]
+mod win_hotkey {
+    use super::HotkeyAction;
+    use crate::hotkeys::{self, Chord};
+    use anyhow::{anyhow, Result};
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     };
-    let modifiers = global_hotkey::hotkey::Modifiers::empty()
-        | if chord.ctrl {
-            global_hotkey::hotkey::Modifiers::CONTROL
-        } else {
-            global_hotkey::hotkey::Modifiers::empty()
-        }
-        | if chord.alt {
-            global_hotkey::hotkey::Modifiers::ALT
-        } else {
-            global_hotkey::hotkey::Modifiers::empty()
-        }
-        | if chord.shift {
-            global_hotkey::hotkey::Modifiers::SHIFT
-        } else {
-            global_hotkey::hotkey::Modifiers::empty()
-        };
-    Ok(global_hotkey::hotkey::HotKey::new(Some(modifiers), code))
-}
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_HOTKEY,
+    };
 
-#[cfg(feature = "desktop")]
-impl Hotkey {
-    pub fn new() -> Self {
-        Self {
-            manager: Mutex::new(None),
-            current: [None; HOTKEY_SLOTS],
-            ids: [None; HOTKEY_SLOTS],
+    /// Thread message used to wake the hotkey loop when the UI submits a new
+    /// chord or asks the thread to stop.
+    const WAKE: u32 = 0x8000 + 21;
+
+    enum Request {
+        Register {
+            slot: usize,
+            label: String,
+            reply: Sender<Result<(), String>>,
+        },
+        Stop,
+    }
+
+    pub struct Hotkey {
+        tx: Sender<Request>,
+        thread_id: u32,
+        join: Option<JoinHandle<()>>,
+    }
+
+    fn modifiers(chord: Chord) -> u32 {
+        let mut mods = MOD_NOREPEAT;
+        if chord.ctrl {
+            mods |= MOD_CONTROL;
         }
-    }
-    pub fn id(&self, slot: usize) -> Option<u32> {
-        self.ids.get(slot).copied().flatten()
-    }
-    pub fn has(&self, slot: usize) -> bool {
-        self.id(slot).is_some()
-    }
-    pub fn register(&mut self, slot: usize, label: &str) -> Result<()> {
-        if slot >= HOTKEY_SLOTS {
-            bail!("热键槽位无效");
+        if chord.alt {
+            mods |= MOD_ALT;
         }
-        let hk = build_hotkey(label)?;
-        for other in 0..HOTKEY_SLOTS {
-            if other != slot && self.current[other].is_some_and(|existing| existing == hk) {
-                bail!("两个全局热键不能相同：{label}");
+        if chord.shift {
+            mods |= MOD_SHIFT;
+        }
+        mods
+    }
+
+    fn apply(
+        current: &mut [Option<(Chord, u32)>; 2],
+        slot: usize,
+        label: &str,
+    ) -> Result<(), String> {
+        if slot >= current.len() {
+            return Err("热键槽位无效".into());
+        }
+        let chord =
+            hotkeys::parse(label).ok_or_else(|| "热键格式无效".to_string())?;
+        if !chord.ctrl && !chord.alt && !chord.shift {
+            return Err("热键需要 Ctrl、Alt 或 Shift 修饰键".into());
+        }
+        let Some(vk) = hotkeys::vk(chord) else {
+            return Err("不支持的热键，请使用字母、数字、F1–F12 或 Space".into());
+        };
+        if current
+            .iter()
+            .enumerate()
+            .any(|(i, other)| i != slot && other.is_some_and(|(c, _)| c == chord))
+        {
+            return Err(format!("两个全局热键不能相同：{label}"));
+        }
+        let id = (slot + 1) as i32;
+        let previous = current[slot];
+        if previous.is_some() {
+            unsafe {
+                UnregisterHotKey(std::ptr::null_mut(), id);
             }
+            current[slot] = None;
         }
-        let mut guard = self.manager.lock().map_err(|_| anyhow!("热键锁失效"))?;
-        if guard.is_none() {
-            *guard = Some(global_hotkey::GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?);
-        }
-        let mgr = guard.as_ref().unwrap();
-        let previous = self.current[slot];
-        if let Some(old) = previous {
-            let _ = mgr.unregister(old);
-        }
-        self.current[slot] = None;
-        self.ids[slot] = None;
-        if mgr.register(hk).is_err() {
-            // Keep the previously working chord instead of leaving the user
-            // without any global hotkey after a failed edit.
-            let restored = match previous {
-                Some(old) => mgr.register(old).is_ok(),
-                None => false,
-            };
-            if let (true, Some(old)) = (restored, previous) {
-                self.current[slot] = Some(old);
-                self.ids[slot] = Some(old.id());
-            }
-            let message = if restored {
-                format!("热键已被其他程序占用：{label}，已恢复原热键")
+        let registered = unsafe {
+            RegisterHotKey(std::ptr::null_mut(), id, modifiers(chord), vk)
+        };
+        if registered == 0 {
+            let error = std::io::Error::last_os_error();
+            let restored = if let Some((old, old_vk)) = previous {
+                let ok = unsafe {
+                    RegisterHotKey(
+                        std::ptr::null_mut(),
+                        id,
+                        modifiers(old),
+                        old_vk,
+                    )
+                } != 0;
+                if ok {
+                    current[slot] = Some((old, old_vk));
+                }
+                ok
             } else {
-                format!("热键已被其他程序占用：{label}")
+                false
             };
-            return Err(anyhow!(message));
+            let reason = if error.raw_os_error() == Some(1409) {
+                format!("热键已被其他程序占用：{label}")
+            } else {
+                format!("无法注册热键 {label}：{error}")
+            };
+            return Err(if restored {
+                format!("{reason}，已恢复原热键")
+            } else {
+                reason
+            });
         }
-        self.current[slot] = Some(hk);
-        self.ids[slot] = Some(hk.id());
+        current[slot] = Some((chord, vk));
         Ok(())
     }
-}
-#[cfg(feature = "desktop")]
-impl Drop for Hotkey {
-    fn drop(&mut self) {
-        if let Ok(guard) = self.manager.lock() {
-            if let Some(mgr) = guard.as_ref() {
-                for hk in self.current.iter().flatten() {
-                    let _ = mgr.unregister(*hk);
+
+    fn run(
+        ctx: egui::Context,
+        events: Sender<HotkeyAction>,
+        rx: mpsc::Receiver<Request>,
+        ready: Sender<u32>,
+    ) {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let _ = ready.send(unsafe { GetCurrentThreadId() });
+        let mut current: [Option<(Chord, u32)>; 2] = [None, None];
+        loop {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if got <= 0 {
+                break;
+            }
+            if msg.message == WM_HOTKEY {
+                let action = match msg.wParam as i32 {
+                    1 => Some(HotkeyAction::Search),
+                    2 => Some(HotkeyAction::Add),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    // Wake egui first, then enqueue: the UI loop cannot miss the
+                    // event even when its window is hidden and unminimized.
+                    ctx.request_repaint();
+                    let _ = events.send(action);
+                }
+                continue;
+            }
+            if msg.message == WAKE {
+                let mut stop = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Request::Register { slot, label, reply }) => {
+                            let _ = reply.send(apply(&mut current, slot, &label));
+                        }
+                        Ok(Request::Stop) => {
+                            stop = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stop = true;
+                            break;
+                        }
+                    }
+                }
+                if stop {
+                    break;
+                }
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        for (slot, item) in current.iter().enumerate() {
+            if item.is_some() {
+                unsafe {
+                    UnregisterHotKey(std::ptr::null_mut(), (slot + 1) as i32);
                 }
             }
         }
+    }
+
+    impl Hotkey {
+        pub fn new(ctx: egui::Context, events: Sender<HotkeyAction>) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let join = thread::Builder::new()
+                .name("kuaitie-hotkeys".into())
+                .spawn(move || run(ctx, events, rx, ready_tx))
+                .expect("启动全局热键线程失败");
+            let thread_id = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(0);
+            Self {
+                tx,
+                thread_id,
+                join: Some(join),
+            }
+        }
+
+        pub fn register(&mut self, slot: usize, label: &str) -> Result<()> {
+            if self.thread_id == 0 {
+                return Err(anyhow!("热键服务尚未就绪"));
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(Request::Register {
+                    slot,
+                    label: label.to_string(),
+                    reply: reply_tx,
+                })
+                .map_err(|_| anyhow!("热键服务不可用"))?;
+            unsafe {
+                PostThreadMessageW(self.thread_id, WAKE, 0, 0);
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(message)) => Err(anyhow!(message)),
+                Err(_) => Err(anyhow!("热键服务未响应")),
+            }
+        }
+    }
+
+    impl Drop for Hotkey {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Request::Stop);
+            if self.thread_id != 0 {
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WAKE, 0, 0);
+                }
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "desktop", windows))]
+pub use win_hotkey::Hotkey;
+
+/// Non-Windows desktop builds compile the same UI; the shortcut service is
+/// unavailable there and reports that when the user tries to register a chord.
+#[cfg(all(feature = "desktop", not(windows)))]
+pub struct Hotkey;
+#[cfg(all(feature = "desktop", not(windows)))]
+impl Hotkey {
+    pub fn new(
+        _ctx: egui::Context,
+        _events: std::sync::mpsc::Sender<HotkeyAction>,
+    ) -> Self {
+        Self
+    }
+    pub fn register(&mut self, _slot: usize, _label: &str) -> Result<()> {
+        bail!("全局热键仅支持 Windows")
     }
 }
 

@@ -1,0 +1,392 @@
+//! Windows notification-area host.
+//!
+//! The tray icon is created and pumped on its own thread. It owns a hidden
+//! top-level window so Explorer can deliver callback messages even while the
+//! main KuaiTie window is hidden. Menu commands are forwarded together with a
+//! repaint wake-up; nothing here polls the UI thread.
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    ShowMain,
+    QuickSearch,
+    AddNote,
+    Settings,
+    Quit,
+}
+
+#[cfg(all(feature = "desktop", windows))]
+mod imp {
+    use super::TrayEvent;
+    use anyhow::{anyhow, Result};
+    use std::mem::size_of;
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
+        NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW,
+        NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, MF_SEPARATOR, MF_STRING,
+        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const TRAY_WINDOW_CLASS: &str = "KuaiTieTrayHost";
+    const TRAY_CALLBACK: u32 = WM_APP + 1;
+    const TRAY_WAKE: u32 = WM_APP + 2;
+    const NIN_SELECT: u32 = 0x400;
+    const MENU_OPEN: u32 = 1;
+    const MENU_QUICK: u32 = 2;
+    const MENU_ADD: u32 = 3;
+    const MENU_SETTINGS: u32 = 4;
+    const MENU_QUIT: u32 = 9;
+
+    enum Request {
+        Stop,
+        Notify { title: String, body: String },
+    }
+
+    pub struct Tray {
+        tx: Sender<Request>,
+        hwnd: isize,
+        join: Option<JoinHandle<()>>,
+    }
+
+    struct TrayProcState {
+        ctx: eframe::egui::Context,
+        events: Sender<TrayEvent>,
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn icon_handle() -> *mut std::ffi::c_void {
+        let png: &[u8] = include_bytes!("../../assets/kuaitie.png");
+        // Since Windows Vista user32 accepts PNG-compressed icon resources, so
+        // the tray uses the same icon as the window without a second build
+        // dependency or a generated .ico file.
+        unsafe {
+            CreateIconFromResourceEx(
+                png.as_ptr(),
+                png.len() as u32,
+                1,
+                0x0003_0000,
+                32,
+                32,
+                0,
+            )
+        }
+    }
+
+    fn empty_nid(hwnd: HWND, hicon: *mut std::ffi::c_void) -> NOTIFYICONDATAW {
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.hIcon = hicon;
+        nid
+    }
+
+    fn send_event(state: &TrayProcState, event: TrayEvent) {
+        state.ctx.request_repaint();
+        let _ = state.events.send(event);
+    }
+
+    unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a TrayProcState> {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayProcState;
+        if raw.is_null() {
+            None
+        } else {
+            Some(&*raw)
+        }
+    }
+
+    unsafe fn append(menu: *mut std::ffi::c_void, id: usize, label: &str) {
+        let text = wide(label);
+        AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+    }
+
+    unsafe fn show_menu(hwnd: HWND, state: &TrayProcState) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        append(menu, MENU_OPEN as usize, "打开 KuaiTie");
+        append(menu, MENU_QUICK as usize, "快速搜索");
+        append(menu, MENU_ADD as usize, "添加记录");
+        append(menu, MENU_SETTINGS as usize, "设置…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        append(menu, MENU_QUIT as usize, "退出 KuaiTie");
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if command != 0 {
+            let event = match command as u32 {
+                MENU_OPEN => Some(TrayEvent::ShowMain),
+                MENU_QUICK => Some(TrayEvent::QuickSearch),
+                MENU_ADD => Some(TrayEvent::AddNote),
+                MENU_SETTINGS => Some(TrayEvent::Settings),
+                MENU_QUIT => Some(TrayEvent::Quit),
+                _ => None,
+            };
+            if let Some(event) = event {
+                send_event(state, event);
+            }
+        }
+    }
+
+    unsafe extern "system" fn tray_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == TRAY_CALLBACK {
+            if let Some(state) = state_of(hwnd) {
+                // NOTIFYICON_VERSION_4 puts the notification code in the low
+                // word of lParam; older shells put the mouse message there.
+                let event = (lparam as u32) & 0xFFFF;
+                if event == WM_CONTEXTMENU || event == WM_RBUTTONUP {
+                    show_menu(hwnd, state);
+                } else if event == WM_LBUTTONUP
+                    || event == WM_LBUTTONDBLCLK
+                    || event == NIN_SELECT
+                {
+                    send_event(state, TrayEvent::ShowMain);
+                }
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn notify(hwnd: HWND, hicon: *mut std::ffi::c_void, title: &str, body: &str) {
+        let mut nid = empty_nid(hwnd, hicon);
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        for (dst, src) in nid.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *dst = src;
+        }
+        for (dst, src) in nid.szInfo.iter_mut().zip(body.encode_utf16()) {
+            *dst = src;
+        }
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn run(
+        ctx: eframe::egui::Context,
+        events: Sender<TrayEvent>,
+        rx: mpsc::Receiver<Request>,
+        ready: Sender<std::result::Result<isize, String>>,
+    ) {
+        let class = wide(TRAY_WINDOW_CLASS);
+        let title = wide("KuaiTie Tray");
+        let hwnd = unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(tray_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+            };
+            RegisterClassW(&class);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.lpszClassName,
+                title.as_ptr(),
+                WS_POPUP,
+                CW_USEDEFAULT,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            let _ = ready.send(Err(format!(
+                "创建托盘宿主窗口失败：{}",
+                std::io::Error::last_os_error()
+            )));
+            return;
+        }
+        let hicon = icon_handle();
+        if hicon.is_null() {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            let _ = ready.send(Err("无法从内嵌 PNG 创建托盘图标".into()));
+            return;
+        }
+        let state = Box::new(TrayProcState { ctx, events });
+        let state_ptr = Box::into_raw(state);
+        let mut nid = empty_nid(hwnd, hicon);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.uCallbackMessage = TRAY_CALLBACK;
+        for (dst, src) in nid.szTip.iter_mut().zip("KuaiTie · 快贴".encode_utf16()) {
+            *dst = src;
+        }
+        let added = unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            Shell_NotifyIconW(NIM_ADD, &nid) != 0
+        };
+        if !added {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = Box::from_raw(state_ptr);
+                DestroyIcon(hicon);
+                DestroyWindow(hwnd);
+            }
+            let _ = ready.send(Err(format!("系统托盘图标添加失败：{err}")));
+            return;
+        }
+        let mut versioned = nid;
+        versioned.Anonymous = NOTIFYICONDATAW_0 {
+            uVersion: NOTIFYICON_VERSION_4,
+        };
+        unsafe {
+            Shell_NotifyIconW(NIM_SETVERSION, &versioned);
+        }
+        let _ = ready.send(Ok(hwnd as isize));
+        loop {
+            let mut msg = unsafe { std::mem::zeroed() };
+            let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if got <= 0 {
+                break;
+            }
+            if msg.message == TRAY_WAKE {
+                let mut stop = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Request::Stop) => {
+                            stop = true;
+                            break;
+                        }
+                        Ok(Request::Notify { title, body }) => {
+                            notify(hwnd, hicon, &title, &body);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stop = true;
+                            break;
+                        }
+                    }
+                }
+                if stop {
+                    break;
+                }
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        unsafe {
+            let mut remove = empty_nid(hwnd, hicon);
+            remove.uFlags = 0;
+            Shell_NotifyIconW(NIM_DELETE, &remove);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(state_ptr);
+            DestroyIcon(hicon);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    impl Tray {
+        pub fn new(ctx: eframe::egui::Context, events: Sender<TrayEvent>) -> Result<Self> {
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let join = thread::Builder::new()
+                .name("kuaitie-tray".into())
+                .spawn(move || run(ctx, events, rx, ready_tx))
+                .map_err(|e| anyhow!("启动托盘线程失败：{e}"))?;
+            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(hwnd)) => Ok(Self {
+                    tx,
+                    hwnd,
+                    join: Some(join),
+                }),
+                Ok(Err(message)) => {
+                    let _ = join.join();
+                    Err(anyhow!(message))
+                }
+                Err(_) => {
+                    let _ = tx.send(Request::Stop);
+                    let _ = join.join();
+                    Err(anyhow!("托盘服务未响应"))
+                }
+            }
+        }
+
+        pub fn notify(&self, title: &str, body: &str) {
+            let _ = self.tx.send(Request::Notify {
+                title: title.to_string(),
+                body: body.to_string(),
+            });
+            unsafe {
+                PostMessageW(self.hwnd as HWND, TRAY_WAKE, 0, 0);
+            }
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Request::Stop);
+            unsafe {
+                PostMessageW(self.hwnd as HWND, TRAY_WAKE, 0, 0);
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "desktop", windows))]
+pub use imp::Tray;
+
+#[cfg(all(feature = "desktop", not(windows)))]
+pub struct Tray;
+#[cfg(all(feature = "desktop", not(windows)))]
+impl Tray {
+    pub fn new(
+        _ctx: eframe::egui::Context,
+        _events: std::sync::mpsc::Sender<TrayEvent>,
+    ) -> Result<Self, anyhow::Error> {
+        Err(anyhow::anyhow!("系统托盘仅支持 Windows"))
+    }
+    pub fn notify(&self, _title: &str, _body: &str) {}
+}

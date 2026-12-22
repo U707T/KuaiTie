@@ -15,8 +15,10 @@ pub const QUICK_ROWS: usize = 6;
 pub const AMBER: Color32 = Color32::from_rgb(250, 159, 35);
 pub const ERROR: Color32 = Color32::from_rgb(211, 47, 47);
 
-/// A complete palette keeps KuaiTie legible in both themes; the primary accent
-/// and selected-card color follow the original collection plugin.
+/// Colours mirror the original 备忘快贴 light/dark stylesheets: warm grey
+/// canvas, white note sheets, indigo action circles and the green selection
+/// accent. Extra fields serve the custom titlebar, tray-style rail and the
+/// compact tag-search overlay.
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -30,35 +32,43 @@ pub struct Palette {
     pub selected: Color32,
     pub input: Color32,
     pub tag_hover: Color32,
+    /// The muted circular buttons on the right action rail.
+    pub rail: Color32,
+    /// Green used by the active sidebar entry and the selected note border.
+    pub success: Color32,
 }
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             dark,
             bg: Color32::from_rgb(48, 49, 51),
-            card: Color32::from_rgb(56, 57, 59),
-            text: Color32::from_rgb(240, 240, 240),
-            muted: Color32::from_rgb(183, 183, 183),
-            line: Color32::from_rgb(82, 83, 86),
+            card: Color32::from_rgb(37, 37, 37),
+            text: Color32::from_rgb(244, 244, 244),
+            muted: Color32::from_rgb(187, 187, 187),
+            line: Color32::from_rgb(80, 81, 84),
             accent: Color32::from_rgb(144, 202, 249),
-            on_accent: Color32::from_rgb(17, 31, 46),
+            on_accent: Color32::from_rgb(18, 32, 46),
             selected: Color32::from_rgb(244, 143, 177),
-            input: Color32::from_rgb(64, 65, 68),
-            tag_hover: Color32::from_rgb(70, 71, 75),
+            input: Color32::from_rgb(65, 66, 68),
+            tag_hover: Color32::from_rgb(72, 73, 75),
+            rail: Color32::from_rgb(62, 63, 65),
+            success: Color32::from_rgb(56, 142, 60),
         }
     } else {
         Palette {
             dark,
             bg: Color32::from_rgb(244, 244, 244),
             card: Color32::WHITE,
-            text: Color32::from_rgb(38, 38, 38),
+            text: Color32::from_rgb(33, 33, 33),
             muted: Color32::from_rgb(119, 119, 119),
             line: Color32::from_rgb(230, 230, 230),
             accent: Color32::from_rgb(63, 81, 181),
             on_accent: Color32::WHITE,
             selected: Color32::from_rgb(245, 0, 87),
-            input: Color32::from_rgb(242, 242, 242),
-            tag_hover: Color32::from_rgb(232, 232, 232),
+            input: Color32::from_rgb(227, 227, 227),
+            tag_hover: Color32::from_rgb(236, 236, 236),
+            rail: Color32::from_rgb(224, 224, 224),
+            success: Color32::from_rgb(56, 142, 60),
         }
     }
 }
@@ -117,6 +127,11 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.button_padding = Vec2::new(10.0, 6.0);
         s.spacing.interact_size.y = 32.0;
         s.spacing.window_margin = Margin::same(18);
+        s.spacing.scroll = egui::style::ScrollStyle::solid();
+        s.spacing.scroll.bar_width = 8.0;
+        s.spacing.scroll.handle_min_length = 40.0;
+        s.spacing.scroll.bar_inner_margin = 2.0;
+        s.spacing.scroll.bar_outer_margin = 2.0;
         s.visuals.window_corner_radius = CornerRadius::same(10);
         s.visuals.menu_corner_radius = CornerRadius::same(7);
         s.visuals.window_shadow = egui::epaint::Shadow {
@@ -183,6 +198,9 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
             w.corner_radius = CornerRadius::same(6);
             w.expansion = 0.0;
         }
+        v.widgets.inactive.bg_fill = p.input;
+        v.widgets.hovered.bg_fill = p.tag_hover;
+        v.widgets.active.bg_fill = p.accent;
         ctx.set_visuals_of(if is_dark { Theme::Dark } else { Theme::Light }, v);
     }
 }
@@ -402,7 +420,187 @@ pub struct CardResponse {
     pub open_image: bool,
     pub rect: Rect,
 }
+/// White sheet cards used by the main library list. Layout follows the original
+/// plugin: 14px content at a 10px inset, at most 200px of body, an optional
+/// dashed remark strip, and a green 2px focus outline inside the card.
 pub fn note_card(
+    ui: &mut egui::Ui,
+    item: &Item,
+    state: CardState<'_>,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    code_cache: &mut std::collections::HashMap<String, Arc<Galley>>,
+) -> CardResponse {
+    let p = state.palette;
+    let mut response = CardResponse {
+        clicked: false,
+        double_clicked: false,
+        secondary_clicked: false,
+        toggled: false,
+        copy_line: None,
+        open_image: false,
+        rect: Rect::NOTHING,
+    };
+    let avail = ui.available_width().max(160.0);
+    let inner_width = (avail - 20.0).max(80.0);
+    let is_image = item.kind == "image";
+    let has_remark = !item.remark.trim().is_empty();
+    let remark_h = if has_remark { 28.0 } else { 0.0 };
+
+    let mut image_size = None;
+    let mut content_galley: Option<Arc<Galley>> = None;
+    let mut body_h = 0.0_f32;
+    if is_image {
+        if let Some(tex) = textures.get(&item.image_digest) {
+            let ts = tex.size();
+            let tw = ts[0] as f32;
+            let th = ts[1] as f32;
+            if tw > 0.0 && th > 0.0 {
+                let scale = ((avail - 16.0).max(40.0) / tw).min(200.0 / th);
+                let size = Vec2::new(tw * scale, th * scale);
+                image_size = Some(size);
+                body_h = size.y;
+            }
+        }
+        if body_h <= 0.0 {
+            body_h = 96.0;
+        }
+        body_h += 4.0;
+    } else {
+        let preview: String = if item.code_lang.is_empty() {
+            item.content.chars().take(1400).collect()
+        } else {
+            item.content.chars().take(2200).collect()
+        };
+        let preview = preview.replace("\r\n", "\n").replace('\r', "\n");
+        let galley = if item.code_lang.is_empty() {
+            ui.fonts(|f| f.layout(preview, font(14.0), p.text, inner_width))
+        } else {
+            let key = format!("{}:{}:{}", item.id, item.rev, inner_width as u32);
+            code_cache
+                .entry(key)
+                .or_insert_with(|| {
+                    ui.fonts(|f| f.layout(preview, mono(14.0), p.text, inner_width))
+                })
+                .clone()
+        };
+        body_h = galley.size().y.clamp(24.0, 200.0);
+        content_galley = Some(galley);
+    }
+    let height = (body_h + 20.0 + remark_h).max(40.0);
+    let desired = Vec2::new(avail, height);
+    let (rect, card_response) =
+        ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(4), p.card);
+
+    if is_image {
+        if let Some(size) = image_size {
+            if let Some(tex) = textures.get(&item.image_digest) {
+                let pos = egui::pos2(rect.center().x - size.x / 2.0, rect.top() + 4.0);
+                let image_rect = Rect::from_min_size(pos, size);
+                let clip = Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.right(), rect.top() + body_h + 1.0),
+                );
+                painter.with_clip_rect(clip).image(
+                    tex.id(),
+                    image_rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                let btn = Rect::from_min_size(
+                    egui::pos2(rect.right() - 36.0, rect.top() + 8.0),
+                    Vec2::splat(26.0),
+                );
+                if ui
+                    .interact(
+                        btn,
+                        ui.id().with(("open_image", item.id.as_str())),
+                        Sense::click(),
+                    )
+                    .on_hover_text("打开图片")
+                    .clicked()
+                {
+                    response.open_image = true;
+                }
+                painter.rect_filled(btn, CornerRadius::same(13), p.card.gamma_multiply(0.92));
+                painter.text(btn.center(), Align2::CENTER_CENTER, "↗", font(17.0), p.muted);
+            }
+        } else {
+            painter.text(
+                egui::pos2(rect.center().x, rect.top() + body_h / 2.0 + 2.0),
+                Align2::CENTER_CENTER,
+                "图片暂不可用",
+                font(13.0),
+                p.muted,
+            );
+        }
+    } else if let Some(galley) = content_galley {
+        let clip = Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+            egui::pos2(rect.right() - 1.0, rect.top() + 10.0 + body_h + 1.0),
+        );
+        painter.with_clip_rect(clip).galley(
+            egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
+            galley,
+            p.text,
+        );
+    }
+
+    if has_remark {
+        let sep_y = rect.bottom() - 28.0;
+        let mut x = rect.left() + 10.0;
+        while x < rect.right() - 10.0 {
+            let x2 = (x + 3.0).min(rect.right() - 10.0);
+            painter.line_segment(
+                [egui::pos2(x, sep_y), egui::pos2(x2, sep_y)],
+                Stroke::new(1.0_f32, p.line),
+            );
+            x += 5.0;
+        }
+        let clipped = painter.with_clip_rect(Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, sep_y),
+            egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+        ));
+        clipped.text(
+            egui::pos2(rect.left() + 10.0, sep_y + 5.0),
+            Align2::LEFT_TOP,
+            truncate_chars(&item.remark, 90),
+            font(12.0),
+            p.muted,
+        );
+    }
+    if state.selected {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, p.success),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if state.pinned {
+        let badge = Rect::from_min_size(
+            egui::pos2(rect.right() - 40.0, rect.top() + 4.0),
+            Vec2::new(34.0, 20.0),
+        );
+        painter.rect_filled(badge, CornerRadius::same(4), p.card);
+        painter.rect_stroke(
+            badge,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, AMBER),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(badge.center(), Align2::CENTER_CENTER, "置顶", font(11.0), AMBER);
+    }
+    response.clicked |= card_response.clicked();
+    response.double_clicked |= card_response.double_clicked();
+    response.secondary_clicked |= card_response.secondary_clicked();
+    response.rect = rect;
+    response
+}
+
+#[allow(dead_code)]
+pub fn legacy_note_card(
     ui: &mut egui::Ui,
     item: &Item,
     state: CardState<'_>,
@@ -654,4 +852,86 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         .corner_radius(CornerRadius::same(5))
         .min_size(Vec2::new(0.0, 24.0));
     ui.add(b)
+}
+
+/// Vector brand mark: orange rounded tile, white flying star and (for note
+/// tags in the search grid) a green bookmark ribbon. Painting it directly keeps
+/// it crisp at both the 40px titlebar size and the 45px result-tile size.
+pub fn brand_icon(painter: &egui::Painter, rect: Rect, ribbon: bool) {
+    let radius = ((rect.width() * 0.18).round() as u8).max(3);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(radius),
+        Color32::from_rgb(250, 160, 34),
+    );
+    let s = rect.width() / 45.0;
+    let pt = |x: f32, y: f32| egui::pos2(rect.left() + x * s, rect.top() + y * s);
+    let mut poly = |points: &[(f32, f32)], color: Color32| {
+        let shape = points.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>();
+        painter.add(egui::Shape::convex_polygon(shape, color, Stroke::NONE));
+    };
+    // Lighter rear wing first, then the two convex halves of the white star.
+    poly(
+        &[(29.5, 4.5), (36.0, 13.5), (36.0, 38.5), (29.0, 31.0)],
+        Color32::from_rgb(252, 207, 151),
+    );
+    poly(
+        &[(5.0, 12.0), (41.4, 22.5), (13.2, 22.5)],
+        Color32::WHITE,
+    );
+    poly(
+        &[(13.2, 22.5), (41.4, 22.5), (5.0, 36.0)],
+        Color32::WHITE,
+    );
+    if ribbon {
+        let green = Color32::from_rgb(2, 149, 68);
+        poly(
+            &[(28.35, 0.0), (35.15, 0.0), (35.15, 17.5), (28.35, 22.0)],
+            green,
+        );
+        poly(
+            &[(35.15, 0.0), (42.0, 0.0), (42.0, 22.0), (35.15, 17.5)],
+            green,
+        );
+    }
+}
+
+/// Material-style toggle used by the settings sheet. Returns the normal egui
+/// response and mutates the bound flag when clicked.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let p = ui.visuals().dark_mode;
+    let off = if p {
+        Color32::from_rgb(96, 97, 100)
+    } else {
+        Color32::from_rgb(189, 189, 189)
+    };
+    let track = if *on {
+        if p {
+            Color32::from_rgb(100, 164, 214)
+        } else {
+            Color32::from_rgb(63, 81, 181)
+        }
+    } else if response.hovered() {
+        Color32::from_rgb(160, 160, 163)
+    } else {
+        off
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(11), track);
+    let knob_x = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+    painter.circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        8.0,
+        if *on {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(245, 245, 245)
+        },
+    );
+    response
 }

@@ -105,6 +105,8 @@ enum Dialog {
     DeleteItems,
     DeleteTag,
     Import,
+    Settings,
+    Help,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastKind {
@@ -268,21 +270,28 @@ pub struct KuaiTie {
     textures: HashMap<String, egui::TextureHandle>,
     code_cache: HashMap<String, std::sync::Arc<egui::Galley>>,
     hotkey: crate::platform::Hotkey,
-    hotkey_search_input: String,
-    hotkey_add_input: String,
+    hotkey_events: std::sync::mpsc::Receiver<crate::platform::HotkeyAction>,
     hotkey_saved: [bool; 2],
+    /// Which shortcut row is waiting for the next key press (0 search, 1 add).
+    hotkey_capture: Option<usize>,
+    hotkey_message: Option<String>,
+    tray: Option<crate::tray::Tray>,
+    tray_events: std::sync::mpsc::Receiver<crate::tray::TrayEvent>,
+    tray_available: bool,
+    tray_error: Option<String>,
+    main_menu_open: bool,
+    window_pinned: bool,
+    close_hint_shown: bool,
+    allow_quit: bool,
     /// Window currently presented: full library or the compact search palette.
     surface: Surface,
     /// Text typed into the quick-search palette. Kept separate from the main
     /// window's filter so closing the palette never changes the main view.
     quick_query: String,
-    quick_rows: Vec<QuickRow>,
-    quick_total: usize,
-    quick_truncated: bool,
+    /// Indices into `tags` matching the quick query, in sidebar order.
+    tag_matches: Vec<usize>,
     quick_selected: usize,
-    /// Tag code selected in the quick bar ("" = all tags). Clicking a tag
-    /// chip or pressing Tab cycles the tag filter, like uTools tag search.
-    quick_tag: String,
+    quick_expanded: bool,
     quick_focus: bool,
     quick_dirty: bool,
     quick_scroll_to_selected: bool,
@@ -297,7 +306,6 @@ pub struct KuaiTie {
     scroll_reset: bool,
     last_theme: Option<bool>,
     applied_theme: Option<bool>,
-    show_help: bool,
     import_path: String,
     import_report: Option<String>,
     settings: Settings,
@@ -312,6 +320,8 @@ struct Settings {
     hotkey_add: String,
     hide_on_copy: bool,
     auto_paste: bool,
+    /// Closing the window hides it to the notification area instead of exiting.
+    close_to_tray: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -321,6 +331,7 @@ impl Default for Settings {
             hotkey_add: crate::hotkeys::DEFAULT_ADD_HOTKEY.into(),
             hide_on_copy: true,
             auto_paste: true,
+            close_to_tray: true,
         }
     }
 }
@@ -369,6 +380,14 @@ impl KuaiTie {
                 engine = None;
             }
         }
+        let (hotkey_tx, hotkey_events) = std::sync::mpsc::channel();
+        let hotkey = crate::platform::Hotkey::new(ctx.clone(), hotkey_tx);
+        let (tray_tx, tray_events) = std::sync::mpsc::channel();
+        let (tray, tray_error) = match crate::tray::Tray::new(ctx.clone(), tray_tx) {
+            Ok(tray) => (Some(tray), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let tray_available = tray.is_some();
         let mut app = Self {
             engine,
             data_root: root,
@@ -402,17 +421,24 @@ impl KuaiTie {
             toast: None,
             textures: HashMap::new(),
             code_cache: HashMap::new(),
-            hotkey: crate::platform::Hotkey::new(),
-            hotkey_search_input: settings.hotkey.clone(),
-            hotkey_add_input: settings.hotkey_add.clone(),
+            hotkey,
+            hotkey_events,
             hotkey_saved: [true, true],
+            hotkey_capture: None,
+            hotkey_message: None,
+            tray,
+            tray_events,
+            tray_available,
+            tray_error,
+            main_menu_open: false,
+            window_pinned: false,
+            close_hint_shown: false,
+            allow_quit: false,
             surface: Surface::Main,
             quick_query: String::new(),
-            quick_rows: Vec::new(),
-            quick_total: 0,
-            quick_truncated: false,
+            tag_matches: Vec::new(),
             quick_selected: 0,
-            quick_tag: String::new(),
+            quick_expanded: false,
             quick_focus: false,
             quick_dirty: false,
             quick_scroll_to_selected: false,
@@ -423,24 +449,27 @@ impl KuaiTie {
             scroll_reset: true,
             last_theme: preferred,
             applied_theme: None,
-            show_help: false,
             import_path: String::new(),
             import_report: None,
             settings,
             storage_warning: None,
             capture_at: None,
         };
-        if let Err(e) = app.hotkey.register(0, &app.hotkey_search_input) {
+        let search_chord = app.settings.hotkey.clone();
+        if let Err(e) = app.hotkey.register(0, &search_chord) {
             app.hotkey_saved[0] = false;
-            app.toast(ToastKind::Warning, format!("{e}；仍可使用窗口内快捷键"));
+            app.toast(ToastKind::Warning, format!("{e}；请在设置中重新录入"));
         }
-        if let Err(e) = app.hotkey.register(1, &app.hotkey_add_input) {
+        let add_chord = app.settings.hotkey_add.clone();
+        if let Err(e) = app.hotkey.register(1, &add_chord) {
             app.hotkey_saved[1] = false;
-            app.toast(ToastKind::Warning, format!("{e}；仍可使用 Ctrl+N 新增"));
+            app.toast(ToastKind::Warning, format!("{e}；窗口内仍可使用 Ctrl+N"));
         }
-        // A hidden window gets no OS paint events, but the global hotkey, the
-        // deferred screenshot and the deferred paste all need `update` to run.
-        // A 4 Hz waker keeps the event loop (and therefore `update`) alive.
+        if let Some(error) = app.tray_error.clone() {
+            app.toast(ToastKind::Warning, format!("后台托盘不可用：{error}"));
+        }
+        // Hotkeys and tray commands wake egui directly. This low-rate fallback
+        // only keeps expiring toasts and deferred screenshot/paste work alive.
         let wake = ctx.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -545,87 +574,22 @@ impl KuaiTie {
     /// rows. The rest of the library is never read: the palette only needs
     /// these few prefixes plus the total count (which SQL already computed).
     fn refresh_quick(&mut self) {
-        let q = self.quick_query.trim().to_string();
-        if q.is_empty() && self.quick_tag.is_empty() {
-            // Original `handleMainPush` returns nothing for an empty query;
-            // selecting a tag chip alone still lists that tag's notes.
-            self.quick_rows.clear();
-            self.quick_total = 0;
-            self.quick_truncated = false;
-            self.quick_dirty = false;
-            return;
-        }
-        let fetched: Result<(Vec<String>, HashMap<String, String>)> = (|| {
-            let e = self.engine.as_ref().ok_or_else(|| anyhow!("本地资料库不可用"))?;
-            let matched = e.search_ids(&q, &self.quick_tag, usize::MAX)?;
-            let head: Vec<String> = matched.iter().take(view::QUICK_ROWS).cloned().collect();
-            let text_ids: Vec<String> = head
-                .iter()
-                .filter_map(|id| self.items.iter().find(|b| &b.id == id))
-                .filter(|b| b.kind != "image")
-                .map(|b| b.id.clone())
-                .collect();
-            let loaded = e.bodies(&text_ids)?;
-            Ok((matched, loaded))
-        })();
-        let (matched, loaded) = match fetched {
-            Ok(v) => v,
-            Err(err) => {
-                self.error("搜索失败", err);
-                return;
+        let query = self.quick_query.trim().to_lowercase();
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        self.tag_matches.clear();
+        if tokens.is_empty() {
+            self.tag_matches.extend(0..self.tags.len());
+        } else {
+            for (idx, (tag, _)) in self.tags.iter().enumerate() {
+                let name = tag.name.to_lowercase();
+                if tokens.iter().all(|token| name.contains(token)) {
+                    self.tag_matches.push(idx);
+                }
             }
-        };
-        for (k, v) in &loaded {
-            self.bodies.insert(k.clone(), v.clone());
         }
-        let total = matched.len();
-        let mut rows: Vec<QuickRow> = Vec::new();
-        for id in matched.iter().take(view::QUICK_ROWS) {
-            let Some(brief) = self.items.iter().find(|b| &b.id == id) else {
-                continue;
-            };
-            let badge = if brief.kind == "image" {
-                Some("图像".to_string())
-            } else if !brief.code_lang.is_empty() {
-                Some(
-                    LANGS
-                        .iter()
-                        .find(|(k, _)| *k == brief.code_lang)
-                        .map_or(brief.code_lang.clone(), |(_, name)| (*name).to_string()),
-                )
-            } else {
-                None
-            };
-            let text = if brief.kind == "image" {
-                brief.remark.clone()
-            } else {
-                loaded
-                    .get(id)
-                    .map(|body| body.chars().take(200).collect::<String>())
-                    .unwrap_or_default()
-            };
-            let tags: Vec<String> = brief
-                .tags
-                .iter()
-                .map(|code| self.tag_label(code))
-                .collect();
-            rows.push(QuickRow {
-                id: id.clone(),
-                badge,
-                tags,
-                text,
-            });
+        if self.tag_matches.is_empty() || self.quick_selected >= self.tag_matches.len() {
+            self.quick_selected = 0;
         }
-        let truncated = total > view::QUICK_ROWS;
-        if truncated {
-            rows.truncate(view::QUICK_ROWS - 1);
-        }
-        if self.quick_selected >= rows.len() {
-            self.quick_selected = rows.len().saturating_sub(1);
-        }
-        self.quick_rows = rows;
-        self.quick_total = total;
-        self.quick_truncated = truncated;
         self.quick_dirty = false;
     }
     fn result_at(&self, index: usize) -> Option<Item> {
@@ -886,33 +850,24 @@ impl KuaiTie {
                 if let Some(pos) = self.position_of(&selected_id) {
                     self.selected = pos;
                 }
-                self.quick_dirty = true;
-                if self.surface == Surface::Quick {
-                    self.refresh_quick();
-                    if let Some(pos) = self.quick_rows.iter().position(|r| r.id == selected_id) {
-                        self.quick_selected = pos;
-                    }
-                }
-                if copied && self.settings.hide_on_copy {
-                    // A hotkey-shown window is raised to always-on-top; drop that
-                    // level again so the hidden window cannot stay above everything.
+                // Auto-paste has to return focus to the previous application.
+                // Even if the user wants the library window to stay open after
+                // a plain copy, an explicit paste request hides it so Ctrl+V is
+                // delivered to the target window rather than to KuaiTie itself.
+                let injected = copied && paste && self.settings.auto_paste;
+                let hide_after_copy = copied && (self.settings.hide_on_copy || injected);
+                if hide_after_copy {
                     self.hide_window(ctx);
-                }
-                if copied && self.surface == Surface::Quick && !self.settings.hide_on_copy {
-                    // Quick palette never stays as a full library after a copy
-                    // when hiding is disabled: it closes back to the caller's
-                    // main view, preserving the filter.
+                } else if copied && self.surface == Surface::Quick {
                     self.show_full_surface(ctx);
                 }
-                let injected =
-                    copied && paste && self.settings.auto_paste && self.settings.hide_on_copy;
                 if injected {
                     // `Visible(false)` is only applied after this frame returns, so
                     // injecting Ctrl+V here would type into KuaiTie's own window.
                     // A detached thread waits for the OS to leave the hidden window
                     // and then sends the keystroke to whatever now has focus.
                     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-                    let delay = if focused { 220 } else { 90 };
+                    let delay = if focused { 170 } else { 80 };
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(delay));
                         crate::platform::paste_foreground();
@@ -1356,21 +1311,10 @@ impl KuaiTie {
         }
     }
     fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        // Each registered HotKey reports `HotKey::id()`; compare against the
-        // ids we stored for the search slot (0) and the add slot (1).
-        let search_id = self.hotkey.id(0);
-        let add_id = self.hotkey.id(1);
-        let mut events = Vec::new();
-        while let Ok(event) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state() == global_hotkey::HotKeyState::Pressed {
-                events.push(event.id());
-            }
-        }
-        for id in events {
-            if Some(id) == add_id {
-                self.on_add_hotkey(ctx);
-            } else if Some(id) == search_id {
-                self.on_search_hotkey(ctx);
+        while let Ok(action) = self.hotkey_events.try_recv() {
+            match action {
+                crate::platform::HotkeyAction::Search => self.on_search_hotkey(ctx),
+                crate::platform::HotkeyAction::Add => self.on_add_hotkey(ctx),
             }
         }
         let expired = self
@@ -1381,6 +1325,69 @@ impl KuaiTie {
             self.toast = None;
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+    }
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.tray_events.try_recv() {
+            match event {
+                crate::tray::TrayEvent::ShowMain => {
+                    if self.surface == Surface::Quick {
+                        self.leave_quick(ctx);
+                    } else {
+                        self.show_full_surface(ctx);
+                    }
+                }
+                crate::tray::TrayEvent::QuickSearch => self.on_search_hotkey(ctx),
+                crate::tray::TrayEvent::AddNote => self.on_add_hotkey(ctx),
+                crate::tray::TrayEvent::Settings => {
+                    if self.surface == Surface::Quick {
+                        self.leave_quick(ctx);
+                    } else {
+                        self.show_full_surface(ctx);
+                    }
+                    self.main_menu_open = false;
+                    if self.dialog.is_none() {
+                        self.hotkey_capture = None;
+                        self.hotkey_message = None;
+                        self.dialog = Some(Dialog::Settings);
+                    }
+                    ctx.request_repaint();
+                }
+                crate::tray::TrayEvent::Quit => self.quit_app(ctx),
+            }
+        }
+    }
+    fn request_close(&mut self, ctx: &egui::Context) {
+        if self.settings.close_to_tray && self.tray_available {
+            self.hide_window(ctx);
+            if !self.close_hint_shown {
+                self.close_hint_shown = true;
+                if let Some(tray) = self.tray.as_ref() {
+                    let hotkey = self.settings.hotkey.clone();
+                    tray.notify(
+                        "KuaiTie 仍在后台运行",
+                        &format!("按 {hotkey} 可随时唤醒；右键托盘图标可退出。"),
+                    );
+                }
+            }
+        } else {
+            self.quit_app(ctx);
+        }
+    }
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.allow_quit = true;
+        self.save_settings();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    fn open_settings_dialog(&mut self, ctx: &egui::Context) {
+        self.main_menu_open = false;
+        self.hotkey_capture = None;
+        self.hotkey_message = None;
+        if self.dialog.is_none() {
+            self.dialog = Some(Dialog::Settings);
+        } else {
+            self.dialog = Some(Dialog::Settings);
+        }
+        ctx.request_repaint();
     }
     /// Global "add note" shortcut: open the editor in a fresh form. If the
     /// window is already focused, show/focus it; if hidden, restore it first.
@@ -1395,43 +1402,83 @@ impl KuaiTie {
         self.open_new();
         ctx.request_repaint();
     }
-    /// Global "search" shortcut: original `handleMainPush` behavior. Opens the
-    /// compact quick-search palette with an empty query; typing filters the
-    /// body/remark in SQLite and shows at most six compact rows.
+    /// Global "search" shortcut: toggle the floating tag-search overlay. It is
+    /// deliberately independent from the main library filter and returns to
+    /// the previous application when hidden.
     fn on_search_hotkey(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if focused && self.surface == Surface::Quick {
-            // Second press hides the palette ("再按一次隐藏").
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_window(ctx);
             return;
         }
         self.enter_quick(ctx);
     }
-    fn show_main_window(&mut self, ctx: &egui::Context) {
+    fn apply_quick_size(&mut self, ctx: &egui::Context) {
+        let monitor_h = ctx
+            .input(|i| i.viewport().monitor_size.map(|m| m.y))
+            .unwrap_or(900.0);
+        let height = if self.quick_expanded {
+            620.0_f32.min((monitor_h - 80.0).max(324.0))
+        } else {
+            324.0
+        };
+        // Lower the minimum before shrinking, then pin it to the new height.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+            997.0, 200.0,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+            997.0, height,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+            997.0, height,
+        )));
+    }
+    fn show_quick_window(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            if self.window_pinned {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            },
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.request_repaint();
     }
-    /// Switch the single window to the full library surface.
+    /// Switch the single borderless window to the full library surface.
     fn show_full_surface(&mut self, ctx: &egui::Context) {
         self.surface = Surface::Main;
         self.quick_center_pending = false;
+        self.main_menu_open = false;
         if self.window_quick != Some(false) {
             self.window_quick = Some(false);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+                760.0, 540.0,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                1010.0, 739.0,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快贴".into()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1000.0, 680.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(720.0, 480.0)));
         }
         self.show_main_window(ctx);
         self.load_bodies();
@@ -1442,73 +1489,60 @@ impl KuaiTie {
         self.dialog = None;
         self.batch = false;
         self.menu_note = None;
+        self.menu_tag = None;
+        self.main_menu_open = false;
         self.quick_query.clear();
-        self.quick_tag.clear();
         self.quick_selected = 0;
+        self.quick_expanded = false;
         self.quick_focus = true;
         self.quick_scroll_to_selected = false;
+        self.quick_dirty = true;
         if self.window_quick != Some(true) {
             self.window_quick = Some(true);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快速搜索".into()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(640.0, 420.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(460.0, 300.0)));
-            // Floating bar near the top-center of the monitor, like uTools'
-            // main-push window. The next frame's viewport info has the final
-            // monitor size; centering is applied once below if available.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                "KuaiTie · 搜索".into(),
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
             self.quick_center_pending = true;
         }
+        self.apply_quick_size(ctx);
         self.refresh_quick();
-        self.show_main_window(ctx);
-        ctx.request_repaint();
+        self.show_quick_window(ctx);
     }
-    /// Return from the quick palette to the full library window without
-    /// losing the user's main-list filter.
+    /// Return from the overlay to the full library without losing its filter.
     fn leave_quick(&mut self, ctx: &egui::Context) {
         if self.surface == Surface::Quick {
             self.show_full_surface(ctx);
         }
     }
-    /// Keyboard behavior of the original main-push list: ↑/↓ (also ←/→ and
-    /// Ctrl+J/K) move the highlight, Enter pastes the highlighted row, Esc
-    /// hides. Ctrl+N opens the full new-note editor.
+    fn open_tag_from_quick(&mut self, ctx: &egui::Context, code: String) {
+        if self.surface == Surface::Quick {
+            self.show_full_surface(ctx);
+        } else {
+            self.show_main_window(ctx);
+        }
+        self.set_mode(Mode::Tag, code);
+        self.focus_search = true;
+        self.quick_dirty = true;
+        ctx.request_repaint();
+    }
+    fn toggle_quick_expanded(&mut self, ctx: &egui::Context) {
+        self.quick_expanded = !self.quick_expanded;
+        self.quick_scroll_to_selected = self.quick_expanded;
+        self.apply_quick_size(ctx);
+        ctx.request_repaint();
+    }
+    /// Keyboard behavior of the search grid: arrows move the tile highlight,
+    /// Enter opens the highlighted tag, Esc clears the query or hides the
+    /// overlay.
     fn quick_keyboard(&mut self, ctx: &egui::Context) {
-        let (enter, up, down, left, right, esc) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Escape),
-            )
-        });
-        let new_shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N));
-        let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-        let (j, k) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::J) && !i.modifiers.ctrl && !i.modifiers.alt,
-                i.key_pressed(Key::K) && !i.modifiers.ctrl && !i.modifiers.alt,
-            )
-        });
-        if tab {
-            // Cycle tag filter: all -> each tag -> all. This is the keyboard
-            // equivalent of uTools' feature/tag sub-menu inside quick search.
-            let codes: Vec<String> = self.tags.iter().map(|(t, _)| t.code.clone()).collect();
-            let current = codes.iter().position(|c| c == &self.quick_tag);
-            self.quick_tag = match current {
-                None => codes.first().cloned().unwrap_or_default(),
-                Some(i) if i + 1 < codes.len() => codes[i + 1].clone(),
-                _ => String::new(),
-            };
-            self.quick_selected = 0;
-            self.quick_dirty = true;
-        }
-        if new_shortcut {
-            self.leave_quick(ctx);
-            self.open_new();
-            return;
-        }
+        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+        let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+        let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+        let left = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft));
+        let right = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight));
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         if esc {
             if !self.quick_query.is_empty() {
                 self.quick_query.clear();
@@ -1519,26 +1553,37 @@ impl KuaiTie {
             }
             return;
         }
-        if self.quick_rows.is_empty() {
+        if self.quick_dirty {
+            self.refresh_quick();
+        }
+        let total = self.tag_matches.len();
+        if total == 0 {
             return;
         }
         if enter {
-            if let Some(row) = self.quick_rows.get(self.quick_selected) {
-                let id = row.id.clone();
-                if let Some(item) = self.item_by_id(&id) {
-                    self.copy(ctx, &item, None, true);
+            if let Some(&idx) = self.tag_matches.get(self.quick_selected) {
+                if let Some((tag, _)) = self.tags.get(idx) {
+                    let code = tag.code.clone();
+                    self.open_tag_from_quick(ctx, code);
                 }
             }
             return;
         }
-        if down || right || j {
-            if self.quick_selected + 1 < self.quick_rows.len() {
-                self.quick_selected += 1;
-                self.quick_scroll_to_selected = true;
-            }
-        } else if up || left || k {
-            self.quick_selected = self.quick_selected.saturating_sub(1);
+        let cols = 8usize;
+        let mut selected = self.quick_selected;
+        if down {
+            selected = (selected + cols).min(total - 1);
+        } else if up {
+            selected = selected.saturating_sub(cols);
+        } else if right {
+            selected = (selected + 1).min(total - 1);
+        } else if left {
+            selected = selected.saturating_sub(1);
+        }
+        if selected != self.quick_selected {
+            self.quick_selected = selected;
             self.quick_scroll_to_selected = true;
+            ctx.request_repaint();
         }
     }
     fn keyboard(&mut self, ctx: &egui::Context) {
@@ -1578,7 +1623,13 @@ impl KuaiTie {
         };
         let comma = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma));
         if comma {
-            self.show_help = !self.show_help;
+            self.main_menu_open = false;
+            self.dialog = Some(Dialog::Help);
+            return;
+        }
+        if esc && self.main_menu_open {
+            self.main_menu_open = false;
+            return;
         }
         if copy_shortcut && !self.batch {
             if let Some(item) = self.selected_item() {
@@ -1655,262 +1706,463 @@ impl KuaiTie {
             }
         }
     }
-    fn open_settings_menu(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        let mut theme_toggle = false;
-        let mut open_settings = false;
-        let mut open_help = false;
-        let mut export_json = false;
-        let mut export_sqlite = false;
-        let mut import = false;
-        let mut quit = false;
-        ui.menu_button(RichText::new("⋯").size(20.0), |ui| {
-            ui.set_min_width(210.0);
-            if ui.button("打开数据目录").clicked() {
+    /// Dropdown anchored under the titlebar hamburger icon.
+    fn main_menu(&mut self, ctx: &egui::Context) {
+        if !self.main_menu_open {
+            return;
+        }
+        let p = view::palette(self.dark);
+        let screen = ctx.screen_rect();
+        let mut action: Option<&'static str> = None;
+        let area = egui::Area::new(egui::Id::new("kuaite-main-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2((screen.right() - 246.0).max(8.0), 68.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(48),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(222.0);
+                        ui.label(RichText::new("KuaiTie · 快贴").size(11.5).color(p.muted));
+                        ui.add_space(2.0);
+                        let mut item = |ui: &mut Ui,
+                                        label: &str,
+                                        key: &'static str,
+                                        danger: bool| {
+                            let color = if danger { view::ERROR } else { p.text };
+                            let r = ui.add(
+                                egui::Button::new(RichText::new(label).size(13.5).color(color))
+                                    .frame(false)
+                                    .min_size(Vec2::new(222.0, 32.0))
+                                    .corner_radius(CornerRadius::same(5)),
+                            );
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                action = Some(key);
+                            }
+                        };
+                        item(ui, "打开数据目录", "data", false);
+                        item(ui, "导入 uTools / KuaiTie 备份…", "import", false);
+                        item(ui, "导出 JSON 备份", "export_json", false);
+                        item(ui, "导出 SQLite 查阅库", "export_sqlite", false);
+                        ui.separator();
+                        let theme_label = if self.dark {
+                            "切换为浅色界面"
+                        } else {
+                            "切换为深色界面"
+                        };
+                        item(ui, theme_label, "theme", false);
+                        item(ui, "快捷键与粘贴设置", "settings", false);
+                        item(ui, "使用说明", "help", false);
+                        ui.separator();
+                        if self.tray_available {
+                            item(ui, "隐藏到系统托盘", "hide", false);
+                        }
+                        item(ui, "退出 KuaiTie", "quit", true);
+                    });
+            });
+        let rect = area.response.rect;
+        if let Some(pos) = ctx.input(|i| {
+            if i.pointer.any_click() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) {
+            if !rect.contains(pos) {
+                self.main_menu_open = false;
+                if action.is_none() {
+                    return;
+                }
+            }
+        }
+        let Some(action) = action else {
+            return;
+        };
+        self.main_menu_open = false;
+        match action {
+            "data" => {
                 let root = self.data_root.clone();
                 if let Err(e) = std::fs::create_dir_all(&root) {
                     self.storage_warning = Some(e.to_string());
                 }
-                open_settings = true;
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(&root)
-                    .spawn();
-                ui.close_menu();
+                let _ = std::process::Command::new("explorer.exe").arg(&root).spawn();
             }
-            if ui.button("导入 uTools / KuaiTie 备份…").clicked() {
-                import = true;
-                ui.close_menu();
+            "import" => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("KuaiTie / uTools JSON 备份", &["json"])
+                    .set_title("选择备份 JSON")
+                    .pick_file();
+                if let Some(path) = picked {
+                    self.start_import(path);
+                }
             }
-            ui.separator();
-            if ui.button("导出 JSON 备份").clicked() {
-                export_json = true;
-                ui.close_menu();
+            "export_json" | "export_sqlite" => {
+                let json = action == "export_json";
+                self.export_with_dialog(json);
             }
-            if ui.button("导出 SQLite 查阅库").clicked() {
-                export_sqlite = true;
-                ui.close_menu();
+            "theme" => {
+                let next = !self.dark;
+                self.preferred_theme = Some(next);
+                self.settings.dark = Some(next);
+                self.save_settings();
             }
-            ui.separator();
-            if ui
-                .button(if self.dark {
-                    "切换为浅色界面"
-                } else {
-                    "切换为深色界面"
-                })
-                .clicked()
-            {
-                theme_toggle = true;
-                ui.close_menu();
+            "settings" => self.open_settings_dialog(ctx),
+            "help" => {
+                self.hotkey_capture = None;
+                self.dialog = Some(Dialog::Help);
             }
-            if ui.button("快捷键与粘贴设置").clicked() {
-                open_settings = true;
-                ui.close_menu();
-            }
-            if ui.button("使用说明  Ctrl+,").clicked() {
-                open_help = true;
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("退出 KuaiTie").clicked() {
-                quit = true;
-                ui.close_menu();
-            }
-        });
-        if theme_toggle {
-            self.preferred_theme = Some(!self.dark);
-            self.settings.dark = self.preferred_theme;
+            "hide" => self.hide_window(ctx),
+            "quit" => self.quit_app(ctx),
+            _ => {}
         }
-        if open_help {
-            self.show_help = true;
-        }
-        if import {
-            let picked = rfd::FileDialog::new()
-                .add_filter("KuaiTie / uTools JSON 备份", &["json"])
-                .set_title("选择备份 JSON")
-                .pick_file();
-            if let Some(p) = picked {
-                self.start_import(p);
-            }
-        }
-        if export_json || export_sqlite {
-            let dialog = rfd::FileDialog::new()
-                .set_title(if export_json {
-                    "导出 JSON 备份"
-                } else {
-                    "导出 SQLite 快照"
-                })
-                .set_file_name(if export_json {
-                    format!(
-                        "KuaiTie-{}.json",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                    )
-                } else {
-                    format!(
-                        "KuaiTie-{}.sqlite",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                    )
-                });
-            let picked = if export_json {
-                dialog.add_filter("JSON", &["json"]).save_file()
+        ctx.request_repaint();
+    }
+    fn export_with_dialog(&mut self, json: bool) {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let dialog = rfd::FileDialog::new()
+            .set_title(if json {
+                "导出 JSON 备份"
             } else {
-                dialog.add_filter("SQLite", &["sqlite"]).save_file()
+                "导出 SQLite 快照"
+            })
+            .set_file_name(if json {
+                format!("KuaiTie-{stamp}.json")
+            } else {
+                format!("KuaiTie-{stamp}.sqlite")
+            });
+        let picked = if json {
+            dialog.add_filter("JSON", &["json"]).save_file()
+        } else {
+            dialog.add_filter("SQLite", &["sqlite"]).save_file()
+        };
+        let Some(path) = picked else {
+            return;
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let result = if json {
+            engine.export_json(&path)
+        } else {
+            engine.export_sqlite(&path)
+        };
+        match result {
+            Ok(()) => self.toast(ToastKind::Success, format!("已导出到 {}", path.display())),
+            Err(e) => self.error("导出失败", e),
+        }
+    }
+    /// Borderless custom titlebar replicating the reference: brand tile,
+    /// rounded search field, menu/pin/minimise/maximise/close glyphs.
+    fn titlebar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let p = view::palette(self.dark);
+        let width = ui.available_width();
+        let (_, rect) = ui.allocate_space(Vec2::new(width, 80.0));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
+
+        let logo_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 16.0, rect.top() + 16.0),
+            Vec2::splat(40.0),
+        );
+        view::brand_icon(&painter, logo_rect, false);
+        let logo = ui
+            .interact(logo_rect, ui.id().with("kuaite-logo"), egui::Sense::click())
+            .on_hover_text("KuaiTie · 快贴");
+        if logo.clicked() {
+            self.main_menu_open = !self.main_menu_open;
+        }
+
+        let search_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 70.0, rect.top() + 14.0),
+            Vec2::new(375.0, 45.0),
+        );
+        painter.rect_filled(search_rect, CornerRadius::same(8), p.input);
+        let search = ui.put(
+            search_rect.shrink2(Vec2::new(12.0, 0.0)),
+            TextEdit::singleline(&mut self.query)
+                .id(egui::Id::new(SEARCH_ID))
+                .frame(false)
+                .font(view::font(15.5))
+                .text_color(p.text)
+                .hint_text(RichText::new("搜索（回车粘贴）").size(15.0).color(p.muted))
+                .vertical_align(Align::Center)
+                .desired_width(search_rect.width() - 24.0)
+                .margin(Margin::symmetric(2, 0)),
+        );
+        if self.focus_search {
+            search.request_focus();
+            self.focus_search = false;
+        }
+        if search.changed() {
+            self.set_query(self.query.clone());
+            self.main_menu_open = false;
+        }
+
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        for (kind, offset) in [
+            ("menu", 236.0_f32),
+            ("pin", 186.0),
+            ("min", 136.0),
+            ("max", 86.0),
+            ("close", 36.0),
+        ] {
+            let center = egui::pos2(rect.right() - offset, rect.top() + 36.0);
+            let hit = egui::Rect::from_center_size(center, Vec2::splat(34.0));
+            let resp = ui
+                .interact(hit, ui.id().with(("kuaite-title-icon", kind)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                painter.rect_filled(hit, CornerRadius::same(4), p.tag_hover);
+            }
+            let color = if kind == "pin" && self.window_pinned {
+                view::AMBER
+            } else if resp.hovered() {
+                p.text
+            } else {
+                Color32::from_rgb(135, 135, 135)
             };
-            if let Some(p) = picked {
-                if let Some(e) = self.engine.as_ref() {
-                    let r = if export_json {
-                        e.export_json(&p)
-                    } else {
-                        e.export_sqlite(&p)
-                    };
-                    match r {
-                        Ok(()) => {
-                            self.toast(ToastKind::Success, format!("已导出到 {}", p.display()))
-                        }
-                        Err(e) => self.error("导出失败", e),
+            paint_title_icon(&painter, kind, center, color, maximized);
+            if resp.clicked() {
+                match kind {
+                    "menu" => self.main_menu_open = !self.main_menu_open,
+                    "pin" => {
+                        self.window_pinned = !self.window_pinned;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            if self.window_pinned {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            },
+                        ));
                     }
+                    "min" => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    "max" => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    "close" => self.request_close(ctx),
+                    _ => {}
                 }
             }
         }
-        if quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Native drag: hands a pressed caption area to the OS move loop. Icon
+        // buttons, search and brand tile keep their own click behaviour.
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        if pressed {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let excludes_search = !search_rect.expand(4.0).contains(pos);
+                let excludes_logo = !logo_rect.expand(4.0).contains(pos);
+                let excludes_buttons = pos.x < rect.right() - 258.0;
+                if rect.contains(pos)
+                    && excludes_search
+                    && excludes_logo
+                    && excludes_buttons
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
         }
     }
-    fn toolbar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        let p = view::palette(self.dark);
-        ui.horizontal_centered(|ui| {
-            let search = ui.add_sized(
-                [(ui.available_width() - 220.0).max(140.0), 32.0],
-                TextEdit::singleline(&mut self.query)
-                    .id(egui::Id::new(SEARCH_ID))
-                    .hint_text("搜索正文、备注或代码  /  回车粘贴")
-                    .margin(Margin::symmetric(14, 6))
-                    .vertical_align(Align::Center),
-            );
-            if self.focus_search {
-                search.request_focus();
-                self.focus_search = false;
-            }
-            if search.changed() {
-                self.set_query(self.query.clone());
-            }
-            if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                self.commit_search(ctx);
-            }
-            ui.add_space(4.0);
-            if view::chip(
-                ui,
-                if self.batch { "取消批量" } else { "批量" },
-                if self.batch { p.selected } else { p.muted },
-            )
-            .clicked()
-            {
-                self.batch = !self.batch;
-                self.batch_ids.clear();
-                self.menu_note = None;
-            }
-            if ui
-                .add_enabled(
-                    self.batch,
-                    egui::Button::new(format!("删除 {}", self.batch_ids.len())),
-                )
-                .clicked()
-            {
-                self.delete_confirm(self.batch_ids.iter().cloned().collect());
-            }
-            ui.separator();
-            self.open_settings_menu(ctx, ui);
-        });
-    }
+    /// Virtualised original-style tag sidebar. Only visible rows are laid out,
+    /// so 13k+ labels do not create a widget for every tag on every frame.
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = view::palette(self.dark);
-        let total = self.items.len();
-        // Count items, not tag links: `tags_with_counts` counts one link per
-        // tag, so summing it would under-report "无标签" for multi-tag notes.
-        // `untagged_count()` answers this in SQL without scanning bodies.
-        let untagged = self.untagged;
+        let footer_h = 47.0_f32;
+        let panel = ui.max_rect();
+        let footer_rect = egui::Rect::from_min_max(
+            egui::pos2(panel.left(), panel.bottom() - footer_h),
+            panel.max,
+        );
+        let scroll_h = (panel.height() - footer_h).max(40.0);
+        let mut clicked_mode: Option<Mode> = None;
+        let mut clicked_tag: Option<String> = None;
+        let mut secondary: Option<(String, egui::Pos2)> = None;
+        let tags = &self.tags;
+        let mode = self.mode;
+        let tag_code = self.tag_code.as_str();
         ScrollArea::vertical()
             .id_salt(TAG_SCROLL)
+            .max_height(scroll_h)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if self.tag_row(ui, "全部", total, self.mode == Mode::All, "▦") {
-                    self.set_mode(Mode::All, String::new());
+            .show_viewport(ui, |ui, viewport| {
+                let width = ui.available_width();
+                let wrap_w = (width - 34.0).max(80.0);
+                let mut total_h = 8.0;
+                for (tag, _) in tags.iter() {
+                    total_h += sidebar_row_height(&tag.name, wrap_w);
                 }
-                if self.tag_row(ui, "无标签", untagged, self.mode == Mode::Untagged, "◇") {
-                    self.set_mode(Mode::Untagged, String::new());
+                total_h += 80.0 + 10.0;
+                let (_, area) = ui.allocate_space(Vec2::new(width, total_h));
+                let origin = area.min;
+                let painter = ui.painter_at(ui.clip_rect());
+                let mut off = 4.0_f32;
+
+                for (is_all, label, selected) in [
+                    (true, "全部", mode == Mode::All),
+                    (false, "无标签", mode == Mode::Untagged),
+                ] {
+                    let row = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, origin.y + off),
+                        Vec2::new(width, 40.0),
+                    );
+                    if off + 40.0 >= viewport.min.y - 8.0 && off <= viewport.max.y + 8.0 {
+                        if selected {
+                            paint_selected_gradient(&painter, row, p);
+                        }
+                        let color = if selected { Color32::WHITE } else { p.muted };
+                        paint_sidebar_special_icon(
+                            &painter,
+                            egui::pos2(row.left() + 30.0, row.center().y),
+                            is_all,
+                            color,
+                        );
+                        painter.text(
+                            egui::pos2(row.left() + 52.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            view::font(14.0),
+                            color,
+                        );
+                        let resp = ui.interact(
+                            row,
+                            ui.id().with(("kuaite-sidebar-mode", label)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            clicked_mode = Some(if is_all { Mode::All } else { Mode::Untagged });
+                        }
+                    }
+                    off += 40.0;
                 }
-                ui.add_space(7.0);
-                ui.separator();
-                ui.add_space(3.0);
-                let tags = self.tags.clone();
-                for (tag, count) in &tags {
-                    let selected = self.mode == Mode::Tag && self.tag_code == tag.code;
-                    let text = if selected {
-                        format!("{}  {}", tag.name, count)
-                    } else {
-                        tag.name.clone()
-                    };
-                    let row = ui.add(
-                        egui::Button::new(RichText::new(text).size(13.0).color(if selected {
-                            p.on_accent
+                for (idx, (tag, _)) in tags.iter().enumerate() {
+                    let name = tag.name.replace(['\r', '\n'], " ");
+                    let h = sidebar_row_height(&name, wrap_w);
+                    if off + h >= viewport.min.y - 4.0 && off <= viewport.max.y + 4.0 {
+                        let row = egui::Rect::from_min_size(
+                            egui::pos2(origin.x, origin.y + off),
+                            Vec2::new(width, h),
+                        );
+                        let selected = mode == Mode::Tag && tag_code == tag.code;
+                        let resp = ui.interact(
+                            row,
+                            ui.id().with(("kuaite-sidebar-tag", idx)),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            paint_selected_gradient(&painter, row, p);
+                        } else if resp.hovered() {
+                            painter.rect_filled(row, CornerRadius::same(4), p.tag_hover);
+                        }
+                        let color = if selected {
+                            Color32::WHITE
+                        } else if resp.hovered() {
+                            p.text
                         } else {
                             p.muted
-                        }))
-                        .fill(if selected {
-                            p.accent
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(ui.available_width(), 30.0))
-                        .wrap_mode(egui::TextWrapMode::Truncate),
-                    );
-                    if row.clicked() {
-                        self.set_mode(Mode::Tag, tag.code.clone());
+                        };
+                        let galley = ui.fonts(|f| {
+                            f.layout(name, view::font(13.0), color, wrap_w)
+                        });
+                        painter.galley(
+                            egui::pos2(row.left() + 16.0, row.top() + 8.0),
+                            galley,
+                            color,
+                        );
+                        if resp.clicked() {
+                            clicked_tag = Some(tag.code.clone());
+                        }
+                        if resp.secondary_clicked() {
+                            secondary = Some((tag.code.clone(), row.right_top()));
+                        }
                     }
-                    if row.secondary_clicked() {
-                        self.menu_tag = Some((tag.code.clone(), row.rect.right_top()));
-                    }
-                    let _ = count;
+                    off += h;
                 }
             });
-    }
-    fn tag_row(
-        &mut self,
-        ui: &mut Ui,
-        name: &str,
-        count: usize,
-        selected: bool,
-        icon: &str,
-    ) -> bool {
-        let p = view::palette(self.dark);
-        let row = ui.add(
-            egui::Button::new(
-                RichText::new(format!("{icon}  {name}  {count}"))
-                    .size(13.5)
-                    .color(if selected { p.on_accent } else { p.muted }),
-            )
-            .fill(if selected {
-                p.accent
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(ui.available_width(), 34.0))
-            .wrap_mode(egui::TextWrapMode::Truncate),
+
+        if let Some(code) = clicked_tag {
+            self.set_mode(Mode::Tag, code);
+        } else if let Some(next) = clicked_mode {
+            self.set_mode(next, String::new());
+        }
+        if let Some((code, pos)) = secondary {
+            self.menu_tag = Some((code, pos));
+        }
+
+        // Footer: new / edit / delete tag, matching the three grey outline
+        // icons at the bottom of the reference sidebar.
+        let painter = ui.painter_at(footer_rect);
+        painter.line_segment(
+            [
+                egui::pos2(footer_rect.left() + 8.0, footer_rect.top()),
+                egui::pos2(footer_rect.right() - 8.0, footer_rect.top()),
+            ],
+            Stroke::new(1.0_f32, p.line),
         );
-        row.clicked()
+        for x in [panel.left() + 52.0, panel.left() + 90.0] {
+            painter.line_segment(
+                [egui::pos2(x, footer_rect.top() + 13.0), egui::pos2(x, footer_rect.bottom() - 13.0)],
+                Stroke::new(1.0_f32, p.line),
+            );
+        }
+        let disabled = if self.dark {
+            Color32::from_rgb(82, 83, 86)
+        } else {
+            Color32::from_rgb(187, 187, 187)
+        };
+        let can_edit = self.mode == Mode::Tag;
+        let mut footer_action: Option<&'static str> = None;
+        for (kind, dx, enabled) in [
+            ("add", 30.0_f32, true),
+            ("edit", 72.0, can_edit),
+            ("delete", 113.0, can_edit),
+        ] {
+            let center = egui::pos2(panel.left() + dx, footer_rect.center().y);
+            let hit = egui::Rect::from_center_size(center, Vec2::splat(32.0));
+            let resp = ui
+                .interact(hit, ui.id().with(("kuaite-sidebar-footer", kind)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() && enabled {
+                painter.rect_filled(hit, CornerRadius::same(6), p.tag_hover);
+            }
+            let color = if enabled { p.muted } else { disabled };
+            paint_action_icon(&painter, kind, center, 18.0, color);
+            if resp.clicked() && enabled {
+                footer_action = Some(kind);
+            }
+        }
+        match footer_action {
+            Some("add") => {
+                self.tag_edit = None;
+                self.tag_form.clear();
+                self.dialog = Some(Dialog::Tag);
+            }
+            Some("edit") if self.mode == Mode::Tag => {
+                let code = self.tag_code.clone();
+                self.tag_form = self.tag_label(&code);
+                self.tag_edit = Some(code);
+                self.dialog = Some(Dialog::Tag);
+            }
+            Some("delete") if self.mode == Mode::Tag => {
+                let code = self.tag_code.clone();
+                self.delete_tag_confirm(&code);
+            }
+            _ => {}
+        }
     }
     fn normal_list(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
-        // Paint only the current page. "加载更多" advances `page`; earlier
-        // pages scroll out of the virtual range and are replaced rather than
-        // accumulated, so neither bodies nor laid-out galleys grow without
-        // bound. The original appended pages, but every card above the new
-        // page would have to stay laid out; the user-visible unit is still
-        // the same 12-row page.
-        let page_start = self.page.saturating_sub(1) * view::PAGE;
+        let page = self.page;
+        let pages = self.results.len().div_ceil(view::PAGE).max(1);
+        let page_start = page.saturating_sub(1) * view::PAGE;
         let page_end = (page_start + view::PAGE).min(self.results.len());
         let slots: Vec<usize> = (page_start..page_end)
             .filter_map(|idx| self.results.get(idx).copied())
@@ -1918,24 +2170,18 @@ impl KuaiTie {
         let mut clicked = None;
         let mut double = None;
         let mut open_img = None;
-        let mut toggled = None;
         let pinned = self.pinned_ids();
-        let batch = self.batch;
         let selected = self.selected;
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut secondary = None;
         let mut selected_rect = None;
+        let mut go_page = None;
         let mut output = ScrollArea::vertical()
             .id_salt(MAIN_SCROLL)
             .auto_shrink([false, false]);
         if self.scroll_reset {
             output = output.vertical_scroll_offset(0.0);
         }
-        // The bodies needed here were fetched by `load_bodies` before paint;
-        // a missing body (e.g. deleted concurrently) skips the card rather
-        // than inventing an empty one.
-        // Pre-resolve the small page into owned records before the paint
-        // closure so the closure borrows the local vectors instead of `self`.
         let cards: Vec<(usize, Item)> = slots
             .iter()
             .enumerate()
@@ -1946,7 +2192,6 @@ impl KuaiTie {
             .collect();
         let textures = &self.textures;
         let code_cache = &mut self.code_cache;
-        let batch_ids = &self.batch_ids;
         let scroll_to_selected = self.scroll_to_selected;
         output.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1960,8 +2205,8 @@ impl KuaiTie {
                     view::CardState {
                         selected: is_selected,
                         pinned: pinned.contains(&item.id),
-                        batch,
-                        checked: batch_ids.contains(&item.id),
+                        batch: false,
+                        checked: false,
                         palette: p,
                         _marker: std::marker::PhantomData,
                     },
@@ -1977,9 +2222,6 @@ impl KuaiTie {
                 if resp.secondary_clicked {
                     secondary = Some(idx);
                 }
-                if resp.toggled {
-                    toggled = Some(item.id.clone());
-                }
                 if resp.open_image {
                     open_img = Some(item.clone());
                 }
@@ -1989,41 +2231,73 @@ impl KuaiTie {
             }
             if scroll_to_selected {
                 if let Some(rect) = selected_rect {
-                    ui.scroll_to_rect(rect, None);
+                    ui.scroll_to_rect(rect.expand(4.0), None);
                 }
+            }
+            if pages > 1 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    let prev = ui.add_enabled(
+                        page > 1,
+                        egui::Button::new(RichText::new("‹ 上一页").size(12.0).color(p.muted))
+                            .frame(false),
+                    );
+                    if prev.clicked() {
+                        go_page = Some(page - 1);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "第 {} / {} 页 · 共 {} 条",
+                            page,
+                            pages,
+                            self.results.len()
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                    let next = ui.add_enabled(
+                        page < pages,
+                        egui::Button::new(RichText::new("下一页 ›").size(12.0).color(p.muted))
+                            .frame(false),
+                    );
+                    if next.clicked() {
+                        go_page = Some(page + 1);
+                    }
+                });
             }
         });
         self.scroll_reset = false;
         self.scroll_to_selected = false;
-        // A scroll-to-selected may have moved the selection into the visible
-        // window; make sure its body is available for the next paint.
+        if let Some(next) = go_page {
+            if next != self.page {
+                self.page = next;
+                self.selected = (next - 1) * view::PAGE;
+                self.scroll_reset = true;
+                self.scroll_to_selected = false;
+                self.menu_note = None;
+                self.load_bodies();
+                ctx.request_repaint();
+                return;
+            }
+        }
         self.load_bodies();
         if let Some(idx) = secondary {
             self.selected = idx;
             if let Some(id) = self.result_at(idx).map(|item| item.id.clone()) {
-                self.menu_note = Some((id.clone(), pointer.unwrap_or(egui::pos2(120.0, 120.0))));
+                self.menu_note = Some((id, pointer.unwrap_or(egui::pos2(120.0, 120.0))));
             }
+            self.main_menu_open = false;
         }
         if let Some(idx) = clicked {
             self.selected = idx;
-            self.scroll_to_selected = false;
+            self.menu_note = None;
+            self.main_menu_open = false;
         }
         if let Some(idx) = double {
-            if !self.batch {
-                if let Some(item) = self.result_at(idx) {
-                    self.selected = idx;
-                    self.copy(ctx, &item, None, true);
-                }
-            }
-        }
-        if self.batch {
-            let toggle = toggled.or_else(|| {
-                clicked.and_then(|idx| self.result_at(idx).map(|item| item.id.clone()))
-            });
-            if let Some(id) = toggle {
-                if !self.batch_ids.remove(&id) {
-                    self.batch_ids.insert(id);
-                }
+            if let Some(item) = self.result_at(idx) {
+                self.selected = idx;
+                self.copy(ctx, &item, None, true);
             }
         }
         if let Some(item) = open_img {
@@ -2048,30 +2322,6 @@ impl KuaiTie {
                 }
             }
         }
-        // Footer: how many rows are shown plus incremental paging.
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "第 {} / {} 页 · 共 {} 条",
-                    self.page,
-                    self.results.len().div_ceil(view::PAGE).max(1),
-                    self.results.len()
-                ))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            let pages = self.results.len().div_ceil(view::PAGE).max(1);
-            if self.page > 1 && ui.button("上一页").clicked() {
-                self.page -= 1;
-                self.selected = (self.page - 1) * view::PAGE;
-                self.scroll_reset = true;
-            }
-            if self.page < pages && ui.button("加载更多").clicked() {
-                self.page += 1;
-                self.selected = (self.page - 1) * view::PAGE;
-                self.scroll_reset = true;
-            }
-        });
     }
     fn batch_list(&mut self, ui: &mut Ui) {
         let p = view::palette(self.dark);
@@ -2171,100 +2421,107 @@ impl KuaiTie {
     }
     fn right_rail(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
-        let has = !self.results.is_empty() && self.view == ViewMode::Normal;
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            let send = ui
-                .add_enabled(
-                    has,
-                    egui::Button::new(RichText::new("➤").size(19.0).color(p.on_accent))
-                        .fill(p.accent)
-                        .corner_radius(CornerRadius::same(22))
-                        .min_size(Vec2::splat(44.0)),
-                )
-                .on_hover_text("执行粘贴（双击记录 / Enter）");
-            if send.clicked() {
-                if let Some(item) = self.selected_item() {
-                    self.copy(ctx, &item, None, true);
-                }
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let cx = rect.center().x;
+        let has = !self.results.is_empty() && self.view == ViewMode::Normal && !self.batch;
+        let batch_enabled = self.batch || self.results.len() >= 2;
+        let buttons = [
+            ("send", rect.top() + 33.0, has, true),
+            ("copy", rect.top() + 98.0, has, false),
+            ("add", rect.top() + 418.0, true, true),
+            ("edit", rect.top() + 483.0, has, false),
+            ("delete", rect.top() + 548.0, has, false),
+            ("batch", rect.top() + 613.0, batch_enabled, false),
+        ];
+        let mut action: Option<&'static str> = None;
+        for (kind, cy, enabled, primary) in buttons {
+            let center = egui::pos2(cx, cy);
+            let hit = egui::Rect::from_center_size(center, Vec2::splat(46.0));
+            let resp = ui
+                .interact(hit, ui.id().with(("kuaite-rail", kind)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if enabled || (kind == "batch" && self.batch) {
+                painter.circle_filled(
+                    center + Vec2::new(0.0, 1.5),
+                    23.0,
+                    Color32::from_black_alpha(14),
+                );
+                painter.circle_filled(
+                    center + Vec2::new(0.0, 1.0),
+                    22.0,
+                    Color32::from_black_alpha(18),
+                );
             }
-            ui.add_space(12.0);
-            let copy = ui
-                .add_enabled(
-                    has,
-                    egui::Button::new(RichText::new("⧉").size(21.0).color(p.text))
-                        .fill(p.card)
-                        .corner_radius(CornerRadius::same(20))
-                        .min_size(Vec2::splat(40.0)),
-                )
-                .on_hover_text("复制内容（Ctrl+C）");
-            if copy.clicked() {
-                if let Some(item) = self.selected_item() {
-                    self.copy(ctx, &item, None, false);
+            let batch_active = kind == "batch" && self.batch;
+            let is_primary = primary || batch_active;
+            let fill = if is_primary {
+                if enabled || batch_active {
+                    p.accent
+                } else {
+                    p.accent.gamma_multiply(0.45)
                 }
+            } else if resp.hovered() && enabled {
+                p.tag_hover
+            } else {
+                p.rail
+            };
+            painter.circle_filled(center, 21.5, fill);
+            let icon = if is_primary {
+                p.on_accent
+            } else if enabled {
+                if self.dark {
+                    Color32::from_rgb(232, 232, 232)
+                } else {
+                    Color32::from_rgb(29, 29, 29)
+                }
+            } else if self.dark {
+                Color32::from_rgb(96, 97, 100)
+            } else {
+                Color32::from_rgb(151, 151, 155)
+            };
+            paint_action_icon(&painter, kind, center, 43.0, icon);
+            if resp.clicked() && (enabled || batch_active) {
+                action = Some(kind);
             }
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                ui.add_space(6.0);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("✎").size(17.0))
-                            .fill(p.card)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::splat(40.0)),
-                    )
-                    .on_hover_text("编辑记录（Ctrl+E）")
-                    .clicked()
-                {
+        }
+        if let Some(kind) = action {
+            match kind {
+                "send" => {
+                    if let Some(item) = self.selected_item() {
+                        self.copy(ctx, &item, None, true);
+                    }
+                }
+                "copy" => {
+                    if let Some(item) = self.selected_item() {
+                        self.copy(ctx, &item, None, false);
+                    }
+                }
+                "add" => {
+                    self.open_new();
+                    self.main_menu_open = false;
+                }
+                "edit" => {
                     if let Some(id) = self.selected_item().map(|i| i.id.clone()) {
                         self.open_edit(&id);
                     }
                 }
-                ui.add_space(12.0);
-                if ui
-                    .add_enabled(
-                        has,
-                        egui::Button::new(RichText::new("🗑").size(17.0))
-                            .fill(p.card)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::splat(40.0)),
-                    )
-                    .on_hover_text("删除记录（Delete）")
-                    .clicked()
-                {
+                "delete" => {
                     if let Some(id) = self.selected_item().map(|i| i.id.clone()) {
                         self.delete_confirm(vec![id]);
                     }
                 }
-                ui.add_space(12.0);
-                if ui
-                    .add_enabled(
-                        self.mode == Mode::Tag,
-                        egui::Button::new(RichText::new("📌").size(16.0))
-                            .fill(p.card)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::splat(40.0)),
-                    )
-                    .on_hover_text("置顶当前标签下的选中记录")
-                    .clicked()
-                {
-                    if let Some(id) = self.selected_item().map(|i| i.id.clone()) {
-                        self.pin(&id);
-                    }
+                "batch" => {
+                    self.batch = !self.batch;
+                    self.batch_ids.clear();
+                    self.menu_note = None;
+                    self.menu_tag = None;
+                    self.main_menu_open = false;
+                    self.scroll_to_selected = false;
                 }
-                ui.add_space(20.0);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("＋").size(23.0).color(p.on_accent))
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(22))
-                            .min_size(Vec2::splat(44.0)),
-                    )
-                    .on_hover_text("新增记录（Ctrl+N）")
-                    .clicked()
-                {
-                    self.open_new();
-                }
-            });
-        });
+                _ => {}
+            }
+        }
     }
     fn main_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
@@ -2737,6 +2994,492 @@ impl KuaiTie {
             self.batch_form.clear();
         }
     }
+    fn apply_hotkey(&mut self, slot: usize, label: &str) {
+        let Some(chord) = crate::hotkeys::parse(label) else {
+            self.hotkey_message = Some("快捷键格式无效".into());
+            return;
+        };
+        if !chord.ctrl && !chord.alt && !chord.shift {
+            self.hotkey_message = Some("请同时按住 Ctrl、Alt 或 Shift".into());
+            return;
+        }
+        let other = if slot == 0 {
+            self.settings.hotkey_add.as_str()
+        } else {
+            self.settings.hotkey.as_str()
+        };
+        if crate::hotkeys::parse(other) == Some(chord) {
+            self.hotkey_message = Some("两个全局快捷键不能相同".into());
+            return;
+        }
+        match self.hotkey.register(slot, label) {
+            Ok(()) => {
+                self.hotkey_saved[slot] = true;
+                if slot == 0 {
+                    self.settings.hotkey = label.to_string();
+                } else {
+                    self.settings.hotkey_add = label.to_string();
+                }
+                self.save_settings();
+                self.hotkey_message = Some(format!("已保存并生效：{label}"));
+                self.toast(ToastKind::Success, format!("快捷键已更新为 {label}"));
+            }
+            Err(e) => {
+                self.hotkey_message = Some(format!("{e}"));
+                self.toast(ToastKind::Warning, format!("{e}"));
+            }
+        }
+    }
+    fn reset_hotkeys(&mut self) {
+        let old_search = self.settings.hotkey.clone();
+        let ok_search = self
+            .hotkey
+            .register(0, crate::hotkeys::DEFAULT_SEARCH_HOTKEY)
+            .is_ok();
+        let ok_add = ok_search
+            && self
+                .hotkey
+                .register(1, crate::hotkeys::DEFAULT_ADD_HOTKEY)
+                .is_ok();
+        if ok_search && ok_add {
+            self.settings.hotkey = crate::hotkeys::DEFAULT_SEARCH_HOTKEY.into();
+            self.settings.hotkey_add = crate::hotkeys::DEFAULT_ADD_HOTKEY.into();
+            self.hotkey_saved = [true, true];
+            self.save_settings();
+            self.hotkey_message = Some("已恢复默认快捷键".into());
+            self.toast(ToastKind::Success, "已恢复默认快捷键".into());
+        } else {
+            if ok_search && old_search != crate::hotkeys::DEFAULT_SEARCH_HOTKEY {
+                let _ = self.hotkey.register(0, &old_search);
+            }
+            self.hotkey_message =
+                Some("默认快捷键被其他程序占用，未恢复；原有设置保持不变".into());
+            self.toast(ToastKind::Warning, "无法恢复默认快捷键，原设置保留".into());
+        }
+    }
+    fn hotkey_setting_row(&mut self, ui: &mut Ui, slot: usize, title: &str, desc: &str) {
+        let p = view::palette(self.dark);
+        let value = if slot == 0 {
+            self.settings.hotkey.clone()
+        } else {
+            self.settings.hotkey_add.clone()
+        };
+        let capturing = self.hotkey_capture == Some(slot);
+        let active = self.hotkey_saved[slot];
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(14.0).strong().color(p.text));
+                ui.label(RichText::new(desc).size(12.0).color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if capturing { "请按下快捷键…" } else { value.as_str() };
+                let button = egui::Button::new(RichText::new(label).size(13.0).color(if capturing {
+                    p.on_accent
+                } else {
+                    p.text
+                }))
+                .fill(if capturing { p.accent } else { p.input })
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(164.0, 34.0));
+                if ui
+                    .add(button)
+                    .on_hover_text("点击后直接按下新快捷键；Esc 取消")
+                    .clicked()
+                {
+                    clicked = true;
+                }
+                let dot_color = if active {
+                    p.success
+                } else {
+                    Color32::from_rgb(237, 108, 2)
+                };
+                ui.label(
+                    RichText::new(if active { "● 已生效" } else { "● 未生效" })
+                        .size(11.5)
+                        .color(dot_color),
+                );
+            });
+        });
+        if clicked {
+            self.hotkey_capture = if capturing { None } else { Some(slot) };
+            self.hotkey_message = None;
+        }
+    }
+    /// Dedicated settings sheet. It is opened by the titlebar menu, the tray
+    /// menu, the avatar in the search overlay and the old sidebar status entry.
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let p = view::palette(self.dark);
+        // ---- shortcut recording -------------------------------------------------
+        if let Some(slot) = self.hotkey_capture {
+            let events = ctx.input(|i| i.events.clone());
+            for event in events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if key == Key::Escape && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                        self.hotkey_capture = None;
+                        self.hotkey_message = Some("已取消快捷键录入".into());
+                        break;
+                    }
+                    if let Some(name) = hotkey_key_name(key) {
+                        if !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                            self.hotkey_message =
+                                Some("请同时按住 Ctrl、Alt 或 Shift 再按主键".into());
+                            continue;
+                        }
+                        let mut parts: Vec<&str> = Vec::new();
+                        if modifiers.ctrl {
+                            parts.push("Ctrl");
+                        }
+                        if modifiers.alt {
+                            parts.push("Alt");
+                        }
+                        if modifiers.shift {
+                            parts.push("Shift");
+                        }
+                        parts.push(name);
+                        let label = parts.join("+");
+                        self.hotkey_capture = None;
+                        self.apply_hotkey(slot, &label);
+                        break;
+                    }
+                }
+            }
+        }
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 80.0).clamp(360.0, 640.0);
+        let body_max = (screen.height() - 190.0).max(220.0);
+        let mut close = false;
+        let mut reset = false;
+        let mut open_dir = false;
+        let mut import = false;
+        let mut export_json = false;
+        let mut export_sqlite = false;
+        egui::Modal::new(egui::Id::new("kuaite-settings-dialog"))
+            .frame(
+                Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(24, 18))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("设置").size(21.0).strong().color(p.text));
+                                ui.label(
+                                    RichText::new("KuaiTie · 快捷键、粘贴与后台运行")
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let x = ui.add(
+                                    egui::Button::new(RichText::new("×").size(22.0).color(p.muted))
+                                        .frame(false)
+                                        .min_size(Vec2::splat(30.0)),
+                                );
+                                if x.on_hover_text("关闭设置").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("kuaite-settings-scroll")
+                    .max_height(body_max)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(24, 12))
+                            .show(ui, |ui| {
+                                ui.set_width((width - 48.0).max(220.0));
+                                settings_heading(ui, "快捷键", p);
+                                self.hotkey_setting_row(
+                                    ui,
+                                    0,
+                                    "快速搜索",
+                                    "在任何窗口唤出标签搜索浮层；再按一次隐藏。",
+                                );
+                                ui.add_space(8.0);
+                                self.hotkey_setting_row(
+                                    ui,
+                                    1,
+                                    "添加记录",
+                                    "直接打开新增记录表单，并自动聚焦内容输入框。",
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("恢复默认快捷键").size(12.5))
+                                                .fill(p.input)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        reset = true;
+                                    }
+                                    if let Some(message) = &self.hotkey_message {
+                                        let color = if message.starts_with("已") {
+                                            p.success
+                                        } else {
+                                            Color32::from_rgb(220, 112, 20)
+                                        };
+                                        ui.label(
+                                            RichText::new(message).size(12.0).color(color),
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new("点击右侧快捷键后直接按下新组合。支持 Ctrl / Alt / Shift 加字母、数字、F1–F12 或 Space；两个热键不能相同。")
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(12.0);
+                                settings_heading(ui, "粘贴", p);
+                                let mut paste_changed = false;
+                                paste_changed |= setting_toggle_row(
+                                    ui,
+                                    p,
+                                    "复制后隐藏窗口",
+                                    "复制或粘贴后窗口缩回托盘，回到之前使用的应用。",
+                                    &mut self.settings.hide_on_copy,
+                                );
+                                ui.add_space(8.0);
+                                paste_changed |= setting_toggle_row(
+                                    ui,
+                                    p,
+                                    "复制后自动粘贴",
+                                    "确认写入剪贴板后发送 Ctrl+V。需要粘贴时会自动隐藏 KuaiTie 以回到目标窗口。",
+                                    &mut self.settings.auto_paste,
+                                );
+                                if paste_changed {
+                                    self.save_settings();
+                                }
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(12.0);
+                                settings_heading(ui, "后台运行", p);
+                                let mut tray_changed = false;
+                                tray_changed |= setting_toggle_row(
+                                    ui,
+                                    p,
+                                    "关闭窗口后常驻托盘",
+                                    "点击关闭、Alt+F4 或 Esc 只隐藏主窗口；全局热键与托盘菜单继续在后台工作。",
+                                    &mut self.settings.close_to_tray,
+                                );
+                                if tray_changed {
+                                    self.save_settings();
+                                }
+                                if self.tray_available {
+                                    ui.label(
+                                        RichText::new("托盘图标：左键打开主界面，右键可快速搜索、添加记录或彻底退出。托盘菜单的「退出 KuaiTie」会结束后台进程。")
+                                            .size(11.5)
+                                            .color(p.muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "系统托盘不可用：{}。关闭窗口仍会退出。",
+                                            self.tray_error.as_deref().unwrap_or("未知原因")
+                                        ))
+                                        .size(12.0)
+                                        .color(view::ERROR),
+                                    );
+                                }
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(12.0);
+                                settings_heading(ui, "外观", p);
+                                let current = self.preferred_theme;
+                                let mut chosen: Option<Option<bool>> = None;
+                                ui.horizontal(|ui| {
+                                    for (label, value) in [
+                                        ("跟随系统", None),
+                                        ("浅色", Some(false)),
+                                        ("深色", Some(true)),
+                                    ] {
+                                        let active = current == value;
+                                        let b = egui::Button::new(
+                                            RichText::new(label)
+                                                .size(12.5)
+                                                .color(if active { p.on_accent } else { p.text }),
+                                        )
+                                        .fill(if active { p.accent } else { p.input })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(86.0, 32.0));
+                                        if ui.add(b).clicked() {
+                                            chosen = Some(value);
+                                        }
+                                    }
+                                });
+                                if let Some(value) = chosen {
+                                    if value != current {
+                                        self.preferred_theme = value;
+                                        self.settings.dark = value;
+                                        self.save_settings();
+                                    }
+                                }
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(12.0);
+                                settings_heading(ui, "数据与备份", p);
+                                ui.label(
+                                    RichText::new(format!("本地数据目录：{}", self.data_root.display()))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let data_button = |ui: &mut Ui, label: &str| -> bool {
+                                        ui.add(
+                                            egui::Button::new(RichText::new(label).size(12.0))
+                                                .fill(p.input)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    };
+                                    if data_button(ui, "打开数据目录") {
+                                        open_dir = true;
+                                    }
+                                    if data_button(ui, "导入备份…") {
+                                        import = true;
+                                    }
+                                    if data_button(ui, "导出 JSON") {
+                                        export_json = true;
+                                    }
+                                    if data_button(ui, "导出 SQLite") {
+                                        export_sqlite = true;
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new("所有记录、标签和设置只保存在本机，不使用网络或账号。")
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("关闭").size(13.0).color(p.on_accent))
+                                            .fill(p.accent)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(Vec2::new(84.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                    });
+            });
+        if reset {
+            self.reset_hotkeys();
+        }
+        if close {
+            self.dialog = None;
+            self.hotkey_capture = None;
+        }
+        if open_dir {
+            let root = self.data_root.clone();
+            let _ = std::fs::create_dir_all(&root);
+            let _ = std::process::Command::new("explorer.exe").arg(&root).spawn();
+        }
+        if import {
+            self.dialog = None;
+            self.hotkey_capture = None;
+            let picked = rfd::FileDialog::new()
+                .add_filter("KuaiTie / uTools JSON 备份", &["json"])
+                .set_title("选择备份 JSON")
+                .pick_file();
+            if let Some(path) = picked {
+                self.start_import(path);
+            }
+        }
+        if export_json || export_sqlite {
+            self.dialog = None;
+            self.hotkey_capture = None;
+            self.export_with_dialog(export_json);
+        }
+    }
+    fn help_dialog(&mut self, ctx: &egui::Context) {
+        let p = view::palette(self.dark);
+        let mut close = false;
+        let mut open_settings = false;
+        Self::modal_shell(ctx, "kuaite-help-dialog", "使用说明", 600.0, p, |ui| {
+            ScrollArea::vertical()
+                .id_salt("kuaite-help-scroll")
+                .max_height((ctx.screen_rect().height() - 230.0).max(220.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    settings_heading(ui, "主界面", p);
+                    for line in [
+                        "Enter / 双击 / 蓝色发送按钮：复制选中记录并自动粘贴。",
+                        "Ctrl+C 或灰色复制按钮：只复制；Ctrl+N：新增；Ctrl+E：编辑；Delete：删除。",
+                        "↑ ↓ ← → 切换记录；右键记录可置顶、复制、编辑或删除。",
+                        "Esc 清除搜索或隐藏窗口；Ctrl+, 打开本说明。",
+                    ] {
+                        ui.label(RichText::new(line).size(12.5).color(p.text));
+                    }
+                    ui.add_space(10.0);
+                    settings_heading(ui, "标签搜索浮层", p);
+                    for line in [
+                        "默认 Ctrl+Alt+Space 在任何应用中唤出；再次按下隐藏。",
+                        "输入关键词即时筛选标签，匹配文字以橙色标记；↑ ↓ ← → 移动选中项。",
+                        "Enter 或单击标签：打开主界面并筛选该标签下的记录。",
+                        "「展开 (数量)」显示全部匹配标签；「收起」回到两行网格。",
+                        "Esc 先清空关键词，再按一次隐藏浮层。",
+                    ] {
+                        ui.label(RichText::new(line).size(12.5).color(p.text));
+                    }
+                    ui.add_space(10.0);
+                    settings_heading(ui, "后台常驻与托盘", p);
+                    ui.label(RichText::new("关闭主窗口后 KuaiTie 默认驻留系统托盘，全局热键仍然有效。左键托盘图标打开主界面；右键菜单可打开设置、搜索、添加记录或彻底退出。可在设置中关闭常驻，让关闭按钮直接退出。").size(12.5).color(p.text));
+                    ui.add_space(10.0);
+                    settings_heading(ui, "数据与隐私", p);
+                    ui.label(RichText::new("KuaiTie 不登录、不联网、不写入 uTools 数据库。记录、标签和图片保存在本地数据目录；设置文件为 settings.json。备份导入前会自动导出当前资料库。").size(12.5).color(p.muted));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("快捷键与粘贴设置").size(12.5).color(p.on_accent)).fill(p.accent).stroke(Stroke::NONE).corner_radius(CornerRadius::same(7)))
+                            .clicked()
+                        {
+                            open_settings = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        });
+        if open_settings {
+            self.open_settings_dialog(ctx);
+        } else if close {
+            self.dialog = None;
+        }
+    }
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(kind) = self.dialog else {
             return;
@@ -2746,10 +3489,17 @@ impl KuaiTie {
             && kind != Dialog::Note
             && kind != Dialog::Import
         {
-            self.dialog = None;
-            return;
+            if kind == Dialog::Settings && self.hotkey_capture.is_some() {
+                // The settings sheet consumes Escape to cancel recording.
+            } else {
+                self.hotkey_capture = None;
+                self.dialog = None;
+                return;
+            }
         }
         match kind {
+            Dialog::Settings => self.settings_dialog(ctx),
+            Dialog::Help => self.help_dialog(ctx),
             Dialog::Note => {
                 let title = if self.form.as_ref().is_some_and(|f| f.id.is_some()) {
                     "编辑记录"
@@ -2992,186 +3742,231 @@ impl KuaiTie {
             }
         }
     }
-    /// Compact quick-search palette: title bar with search box, at most six
-    /// rows, and the original "共搜索到 N 条记录，查看更多..." hint. No sidebar,
-    /// no full cards, no image decoding; only the text needed for the prefix
-    /// of each visible row was loaded by `refresh_quick`.
+    /// Floating tag search modelled after the supplied 997×324 reference:
+    /// large quiet search line, circular avatar, "搜索结果 / 展开 (N)" header
+    /// and an eight-column grid of orange bookmark tiles. Collapsed shows two
+    /// rows; expanding reveals every matching tag in a virtualised scroller.
     fn quick_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
-        let mut leave = false;
-        let empty_query = self.quick_query.trim().is_empty() && self.quick_tag.is_empty();
-        Frame::new()
-            .fill(p.bg)
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("备忘搜索").size(15.0).strong());
-                    ui.label(RichText::new("KuaiTie").size(11.5).color(p.accent));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("打开主界面").size(11.5).color(p.muted)).frame(false))
-                            .clicked()
-                        {
-                            leave = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                let edit = ui.add_sized(
-                    [ui.available_width(), 34.0],
-                    TextEdit::singleline(&mut self.quick_query)
-                        .id(egui::Id::new(QUICK_SEARCH_ID))
-                        .hint_text("搜索正文或备注，Tab 切换标签筛选…")
-                        .margin(Margin::symmetric(10, 6)),
-                );
-                if self.quick_focus {
-                    edit.request_focus();
-                    self.quick_focus = false;
-                }
-                if edit.changed() {
-                    self.quick_selected = 0;
-                    self.quick_scroll_to_selected = false;
-                    self.quick_dirty = true;
-                }
-                // Tag chips: clicking filters the quick list by that tag;
-                // "全部" clears the filter. This is the floating-bar version
-                // of uTools' tag feature list.
-                let mut new_tag: Option<String> = None;
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if view::chip(ui, "全部", if self.quick_tag.is_empty() { p.accent } else { p.muted }).clicked() {
-                        new_tag = Some(String::new());
-                    }
-                    let tags: Vec<(String, String)> = self
-                        .tags
-                        .iter()
-                        .map(|(t, _)| (t.code.clone(), t.name.clone()))
-                        .collect();
-                    for (code, name) in tags.into_iter().take(18) {
-                        let selected = self.quick_tag == code;
-                        if view::chip(ui, &name, if selected { p.accent } else { p.muted }).clicked() {
-                            new_tag = Some(if selected { String::new() } else { code });
-                        }
-                    }
-                });
-                if let Some(code) = new_tag {
-                    self.quick_tag = code;
-                    self.quick_selected = 0;
-                    self.quick_dirty = true;
-                }
-                ui.add_space(4.0);
-                ui.separator();
-            });
-        if leave {
-            self.leave_quick(ctx);
+        let rect = ui.max_rect();
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
+
+        let input_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 18.0, rect.top() + 10.0),
+            Vec2::new((rect.width() - 96.0).max(160.0), 48.0),
+        );
+        let edit = ui.put(
+            input_rect,
+            TextEdit::singleline(&mut self.quick_query)
+                .id(egui::Id::new(QUICK_SEARCH_ID))
+                .frame(false)
+                .font(view::font(24.0))
+                .text_color(p.text)
+                .hint_text(RichText::new("搜索标签…").size(20.0).color(p.muted))
+                .vertical_align(Align::Center)
+                .margin(Margin::ZERO)
+                .desired_width(input_rect.width()),
+        );
+        if self.quick_focus {
+            edit.request_focus();
+            self.quick_focus = false;
+        }
+        if edit.changed() {
+            self.quick_selected = 0;
+            self.quick_dirty = true;
+            self.quick_scroll_to_selected = true;
+        }
+
+        // Neutral circular account placeholder. KuaiTie has no account or
+        // cloud profile; clicking it opens the local settings sheet instead.
+        let avatar = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 32.0, rect.top() + 32.0),
+            Vec2::splat(40.0),
+        );
+        let avatar_resp = ui
+            .interact(avatar, ui.id().with("kuaite-quick-avatar"), egui::Sense::click())
+            .on_hover_text("设置");
+        painter.circle_filled(avatar.center(), 20.0, Color32::from_rgb(246, 246, 248));
+        painter.circle_stroke(avatar.center(), 19.5, Stroke::new(1.0_f32, Color32::from_rgb(222, 223, 230)));
+        let person = Color32::from_rgb(46, 47, 54);
+        painter.circle_filled(avatar.center() + Vec2::new(0.0, -4.0), 6.5, person);
+        painter
+            .with_clip_rect(avatar)
+            .circle_filled(avatar.center() + Vec2::new(0.0, 15.0), 12.0, person);
+        if avatar_resp.clicked() {
+            self.show_full_surface(ctx);
+            self.open_settings_dialog(ctx);
             return;
         }
-        let rows = std::mem::take(&mut self.quick_rows);
-        let truncated = self.quick_truncated;
-        let total = self.quick_total;
-        let selected = self.quick_selected;
-        let scroll_to_selected = self.quick_scroll_to_selected;
-        let mut chosen: Option<usize> = None;
-        let mut rects: Vec<Option<egui::Rect>> = vec![None; rows.len()];
-        let mut scroll = ScrollArea::vertical()
-            .id_salt(QUICK_SCROLL)
-            .auto_shrink([false, false]);
-        if scroll_to_selected {
-            scroll = scroll.max_height((ui.available_height() - 30.0).max(80.0));
-        }
-        scroll.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            if empty_query {
-                ui.add_space(18.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("输入关键词搜索快贴").size(14.0).color(p.muted));
-                    ui.label(RichText::new("Enter 粘贴 · Esc 关闭").size(11.5).color(p.muted));
-                });
-            } else if rows.is_empty() {
-                ui.add_space(18.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("没有找到匹配的记录").size(14.0).color(p.muted));
-                });
-            } else {
-                for (idx, row) in rows.iter().enumerate() {
-                    let is_sel = idx == selected;
-                    let bg = if is_sel { p.accent.gamma_multiply(0.16) } else { p.card };
-                    let border = if is_sel { p.accent } else { p.line };
-                    let r = Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                if let Some(badge) = &row.badge {
-                                    let color = if badge == "图像" { view::AMBER } else { p.accent };
-                                    let _ = view::chip(ui, badge, color);
-                                    ui.add_space(2.0);
-                                }
-                                let flat = row.text.replace(['\r', '\n'], " ");
-                                let text = if flat.is_empty() { "（空）" } else { flat.as_str() };
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).size(13.5).color(p.text))
-                                        .truncate(),
-                                );
-                            });
-                            if !row.tags.is_empty() {
-                                ui.add_space(2.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for tag in &row.tags {
-                                        let _ = view::chip(ui, &format!("#{tag}"), p.muted);
-                                    }
-                                });
-                            }
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    rects[idx] = Some(r.rect);
-                    if r.clicked() || r.double_clicked() {
-                        chosen = Some(idx);
-                    }
-                }
-                if truncated {
-                    ui.add_space(2.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(format!("共搜索到 {} 条记录，查看更多...", total))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                    });
-                }
-            }
-            if scroll_to_selected {
-                if let Some(rect) = rects.get(selected).and_then(|r| *r) {
-                    ui.scroll_to_rect(rect, None);
-                }
-            }
-        });
-        self.quick_scroll_to_selected = false;
-        self.quick_rows = rows;
-        if let Some(idx) = chosen {
-            self.quick_selected = idx;
-            if let Some(row) = self.quick_rows.get(idx) {
-                let id = row.id.clone();
-                if let Some(item) = self.item_by_id(&id) {
-                    self.copy(ctx, &item, None, true);
-                }
-            }
-        }
-        ui.add_space(2.0);
-        if !empty_query && !self.quick_rows.is_empty() {
-            ui.label(
-                RichText::new(format!("{} 条匹配 · Enter 粘贴 · ↑↓ 选择 · Tab 切换标签 · Esc 关闭", self.quick_total))
-                    .size(11.0)
-                    .color(p.muted),
-            );
-        }
+
         if self.quick_dirty {
             self.refresh_quick();
+        }
+        let query = self.quick_query.trim().to_string();
+        let total = self.tag_matches.len();
+        let heading = if query.is_empty() { "全部标签" } else { "搜索结果" };
+        painter.text(
+            egui::pos2(rect.left() + 16.0, rect.top() + 82.0),
+            Align2::LEFT_CENTER,
+            heading,
+            view::font(15.0),
+            p.text,
+        );
+        let toggle_label = if self.quick_expanded {
+            "收起".to_string()
+        } else {
+            format!("展开 ({total})")
+        };
+        let toggle_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 260.0, rect.top() + 64.0),
+            egui::pos2(rect.right() - 24.0, rect.top() + 96.0),
+        );
+        let toggle = ui
+            .interact(toggle_rect, ui.id().with("kuaite-quick-expand"), egui::Sense::click())
+            .on_hover_text("展开或收起全部匹配标签");
+        painter.text(
+            egui::pos2(toggle_rect.right(), toggle_rect.center().y),
+            Align2::RIGHT_CENTER,
+            &toggle_label,
+            view::font(15.5),
+            if toggle.hovered() { p.text } else { p.muted },
+        );
+        if toggle.clicked() {
+            self.toggle_quick_expanded(ctx);
+            ctx.request_repaint();
+        }
+
+        let grid_top = rect.top() + 101.0;
+        let grid_h = (rect.bottom() - grid_top).max(80.0);
+        if total == 0 {
+            let message = if query.is_empty() {
+                "资料库里还没有标签".to_string()
+            } else {
+                format!("没有找到包含「{query}」的标签")
+            };
+            painter.text(
+                egui::pos2(rect.center().x, grid_top + 70.0),
+                Align2::CENTER_CENTER,
+                message,
+                view::font(15.0),
+                p.muted,
+            );
+            return;
+        }
+        let shown = if self.quick_expanded { total } else { total.min(16) };
+        let rows = shown.div_ceil(8);
+        let selected = self.quick_selected;
+        let scroll_to_selected = self.quick_scroll_to_selected;
+        let tags = &self.tags;
+        let matches = &self.tag_matches;
+        let expanded = self.quick_expanded;
+        let selected_bg = if self.dark {
+            Color32::from_rgb(68, 69, 73)
+        } else {
+            Color32::from_rgb(215, 215, 217)
+        };
+        let hover_bg = if self.dark {
+            Color32::from_rgb(57, 58, 61)
+        } else {
+            Color32::from_rgb(235, 235, 237)
+        };
+        let highlight = if self.dark {
+            Color32::from_rgb(255, 183, 77)
+        } else {
+            Color32::from_rgb(239, 143, 30)
+        };
+        let mut chosen: Option<usize> = None;
+        let cell_h = 113.0_f32;
+        ScrollArea::vertical()
+            .id_salt(QUICK_SCROLL)
+            .max_height(grid_h)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show_viewport(ui, |ui, viewport| {
+                let width = ui.available_width();
+                let pad_left = 15.0_f32;
+                let cell_w = ((width - pad_left - 12.0) / 8.0).max(64.0);
+                let (_, area) = ui.allocate_space(Vec2::new(width, rows as f32 * cell_h));
+                let origin = area.min;
+                let painter = ui.painter_at(ui.clip_rect());
+                let first_row = ((viewport.min.y / cell_h).floor().max(0.0) as usize).min(rows);
+                let last_row = (((viewport.max.y / cell_h).ceil() as usize) + 1).min(rows);
+                for row in first_row..last_row {
+                    for col in 0..8 {
+                        let idx = row * 8 + col;
+                        if idx >= shown {
+                            break;
+                        }
+                        let Some(&tag_idx) = matches.get(idx) else {
+                            continue;
+                        };
+                        let Some((tag, _)) = tags.get(tag_idx) else {
+                            continue;
+                        };
+                        let cell = egui::Rect::from_min_size(
+                            egui::pos2(
+                                origin.x + pad_left + col as f32 * cell_w,
+                                origin.y + row as f32 * cell_h,
+                            ),
+                            Vec2::new(cell_w, cell_h),
+                        );
+                        let resp = ui
+                            .interact(
+                                cell,
+                                ui.id().with(("kuaite-quick-tag", tag.code.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if idx == selected {
+                            painter.rect_filled(cell, CornerRadius::same(8), selected_bg);
+                        } else if resp.hovered() {
+                            painter.rect_filled(cell, CornerRadius::same(8), hover_bg);
+                        }
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(cell.center().x, cell.top() + 32.5),
+                            Vec2::splat(45.0),
+                        );
+                        view::brand_icon(&painter, icon_rect, true);
+                        let name = tag.name.replace(['\r', '\n'], " ");
+                        let galley = quick_label_galley(
+                            ui,
+                            &name,
+                            &query,
+                            cell_w - 8.0,
+                            p.text,
+                            highlight,
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                cell.center().x - galley.size().x / 2.0,
+                                cell.top() + 66.0,
+                            ),
+                            galley,
+                            p.text,
+                        );
+                        if idx == selected && scroll_to_selected {
+                            ui.scroll_to_rect(cell, None);
+                        }
+                        if resp.clicked() || resp.double_clicked() {
+                            chosen = Some(idx);
+                        }
+                    }
+                }
+            });
+        self.quick_scroll_to_selected = false;
+        if let Some(idx) = chosen {
+            self.quick_selected = idx;
+            if let Some(&tag_idx) = self.tag_matches.get(idx) {
+                if let Some((tag, _)) = self.tags.get(tag_idx) {
+                    let code = tag.code.clone();
+                    self.open_tag_from_quick(ctx, code);
+                }
+            }
+        }
+        // Expanded lists keep keyboard selection responsive to wheel scrolling.
+        if !expanded && self.quick_selected >= shown {
+            self.quick_selected = shown.saturating_sub(1);
         }
     }
     fn toast_overlay(&self, ctx: &egui::Context, toast: &Toast, p: Palette) {
@@ -3200,92 +3995,390 @@ impl KuaiTie {
             });
     }
     fn overlays(&mut self, ctx: &egui::Context) {
-        let p = view::palette(self.dark);
-        if self.show_help {
-            let mut open = self.show_help;
-            let mut apply_hotkey = false;
-            egui::Window::new("KuaiTie 快捷键与设置").collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
-                ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("快速搜索热键（默认 Ctrl+Alt+Space）打开紧凑悬浮搜索条：只查正文和备注，最多显示 6 条，可点标签或 Tab 切换标签筛选，Enter 粘贴；再按一次隐藏。");
-                ui.label("添加快捷热键（默认 Ctrl+Alt+N）直接打开新增记录表单。");
-                ui.label("Enter：复制选中记录并发送 Ctrl+V；Esc：清除搜索或隐藏窗口。");
-                ui.label("↑ ↓ ← →：切换记录；Ctrl+C：仅复制，不自动粘贴；双击：执行粘贴。");
-                ui.separator();ui.label(RichText::new("整理").strong().size(15.0));ui.label("Ctrl+N：新增；Ctrl+E：编辑；Delete：删除；Ctrl+,：打开本说明。");
-                ui.label("批量：勾选记录后追加标签；只有“无标签”视图使用未分类筛选。");
-                ui.label("标签置顶：进入具体标签，右键或点击右侧图钉。标签下仅一条置顶且全部置顶时，从外部唤出不搜索直接粘贴。");
-                ui.separator();ui.label(RichText::new("全局热键").strong().size(15.0));
-                ui.horizontal(|ui|{ui.label("快速搜索");ui.add(TextEdit::singleline(&mut self.hotkey_search_input).hint_text("Ctrl+Alt+Space").desired_width(170.0));});
-                ui.horizontal(|ui|{ui.label("添加记录");ui.add(TextEdit::singleline(&mut self.hotkey_add_input).hint_text("Ctrl+Alt+N").desired_width(170.0));if ui.button("应用").clicked(){apply_hotkey=true;}});
-                ui.label(RichText::new("格式：Ctrl / Alt / Shift + 字母、F1–F12 或 Space；仅当 KuaiTie 运行时生效。").size(12.0).color(p.muted));
-                ui.checkbox(&mut self.settings.hide_on_copy,"复制后隐藏主窗口，返回之前使用的应用");ui.checkbox(&mut self.settings.auto_paste,"执行粘贴时发送 Ctrl+V（物理按住修饰键时跳过注入）");
-                ui.separator();ui.label(RichText::new("隐私与迁移").strong().size(15.0));ui.label("不需要登录、联网或 uTools。数据文件位于本地数据目录；导入只读取指定 JSON 与图片附件。");ui.label("文本条目以纯文本显示，图片只解码 PNG / JPEG。备份中的删除墓碑作为历史保留，不显示为记录。");
-                if ui.button("关闭").clicked(){open=false;}
-            });
-            self.show_help = open;
-            if apply_hotkey {
-                let mut all_ok = true;
-                let mut messages: Vec<String> = Vec::new();
-                let inputs = [
-                    (0usize, self.hotkey_search_input.clone()),
-                    (1usize, self.hotkey_add_input.clone()),
-                ];
-                for (slot, input) in inputs {
-                    match self.hotkey.register(slot, &input) {
-                        Ok(()) => {
-                            self.hotkey_saved[slot] = true;
-                            if slot == 0 {
-                                self.settings.hotkey = input;
-                            } else {
-                                self.settings.hotkey_add = input;
-                            }
-                        }
-                        Err(e) => {
-                            all_ok = false;
-                            self.hotkey_saved[slot] = false;
-                            messages.push(format!("{e}"));
-                        }
-                    }
-                }
-                if all_ok {
-                    self.save_settings();
-                    self.toast(ToastKind::Success, "全局热键已更新");
-                } else {
-                    self.toast(ToastKind::Warning, messages.join("；"));
-                }
+        if let Some(toast) = &self.toast {
+            let p = view::palette(self.dark);
+            self.toast_overlay(ctx, toast, p);
+        }
+    }
+}
+
+fn mix_color(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let t = amount.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Original sidebar selection: opaque green on the left fading to the canvas
+/// colour near the right edge.
+fn paint_selected_gradient(painter: &egui::Painter, rect: egui::Rect, p: Palette) {
+    let steps = 36;
+    let extent = rect.width() * 0.90;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let alpha = (1.0 - (t0 + t1) * 0.5 * 0.90).clamp(0.0, 1.0);
+        let color = mix_color(p.bg, p.success, alpha);
+        let piece = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + extent * t0, rect.top()),
+            egui::pos2(rect.left() + extent * t1 + 0.7, rect.bottom()),
+        );
+        painter.rect_filled(piece, CornerRadius::ZERO, color);
+    }
+}
+
+/// Conservative wrapped-line estimate for a tag label. Predictions round up
+/// slightly (wrap width 178, lines 21px) so the real galley always fits in the
+/// virtualised row and never overlaps its neighbour.
+fn sidebar_row_height(name: &str, max_width: f32) -> f32 {
+    let size = 13.0_f32;
+    let mut lines = 1usize;
+    let mut used = 0.0_f32;
+    for ch in name.chars() {
+        if ch == '\n' || ch == '\r' {
+            lines += 1;
+            used = 0.0;
+            continue;
+        }
+        let w = if ch == ' ' {
+            size * 0.34
+        } else if ch.is_ascii() {
+            size * 0.60
+        } else {
+            size
+        };
+        if used > 0.0 && used + w > max_width {
+            lines += 1;
+            used = 0.0;
+        }
+        used += w;
+    }
+    lines as f32 * 21.0 + 16.0
+}
+
+fn paint_sidebar_special_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    all: bool,
+    color: Color32,
+) {
+    if all {
+        for (dx, dy) in [(-7.0_f32, -7.0_f32), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
+            let sq = egui::Rect::from_min_size(
+                egui::pos2(center.x + dx, center.y + dy),
+                Vec2::splat(6.0),
+            );
+            painter.rect_filled(sq, CornerRadius::same(1), color);
+        }
+    } else {
+        let pts: Vec<egui::Pos2> = [
+            (-8.0, -6.0),
+            (-1.0, -6.0),
+            (8.0, 0.0),
+            (-1.0, 6.0),
+            (-8.0, 6.0),
+            (-8.0, -6.0),
+        ]
+        .into_iter()
+        .map(|(dx, dy)| egui::pos2(center.x + dx, center.y + dy))
+        .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.7_f32, color)));
+        painter.circle_filled(center + Vec2::new(0.5, 0.0), 1.4, color);
+    }
+}
+
+/// Outline icons for the custom caption buttons. Keeping them as line art
+/// avoids relying on emoji fonts (which render inconsistently on Windows).
+fn paint_title_icon(
+    painter: &egui::Painter,
+    kind: &str,
+    center: egui::Pos2,
+    color: Color32,
+    maximized: bool,
+) {
+    let stroke = Stroke::new(1.6_f32, color);
+    let seg = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment(
+            [
+                egui::pos2(center.x + a.0, center.y + a.1),
+                egui::pos2(center.x + b.0, center.y + b.1),
+            ],
+            stroke,
+        );
+    };
+    match kind {
+        "menu" => {
+            for dy in [-5.0_f32, 0.0, 5.0] {
+                seg((-7.5, dy), (7.5, dy));
+            }
+        }
+        "min" => seg((-7.5, 0.0), (7.5, 0.0)),
+        "max" if maximized => {
+            let back = egui::Rect::from_min_max(
+                egui::pos2(center.x - 5.0, center.y - 7.5),
+                egui::pos2(center.x + 7.5, center.y + 5.0),
+            );
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            seg((-7.5, -5.0), (5.0, -5.0));
+            seg((-7.5, -5.0), (-7.5, 7.5));
+            seg((-7.5, 7.5), (5.0, 7.5));
+            seg((5.0, 7.5), (5.0, 5.0));
+        }
+        "max" => {
+            let frame = egui::Rect::from_min_max(
+                egui::pos2(center.x - 7.5, center.y - 7.5),
+                egui::pos2(center.x + 7.5, center.y + 7.5),
+            );
+            painter.rect_stroke(
+                frame,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        "close" => {
+            seg((-6.0, -6.0), (6.0, 6.0));
+            seg((6.0, -6.0), (-6.0, 6.0));
+        }
+        "pin" => {
+            let pts: Vec<egui::Pos2> = [
+                (-3.5, -8.5),
+                (3.5, -8.5),
+                (3.0, -2.0),
+                (6.0, 1.0),
+                (6.0, 2.5),
+                (-6.0, 2.5),
+                (-6.0, 1.0),
+                (-3.0, -2.0),
+                (-3.5, -8.5),
+            ]
+            .into_iter()
+            .map(|(dx, dy)| egui::pos2(center.x + dx, center.y + dy))
+            .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
+            seg((0.0, 2.5), (0.0, 10.0));
+        }
+        _ => {}
+    }
+}
+
+/// Material-like action glyphs used on the round rail buttons and the small
+/// sidebar footer. `diameter` sets the normalised drawing scale.
+fn paint_action_icon(
+    painter: &egui::Painter,
+    kind: &str,
+    center: egui::Pos2,
+    diameter: f32,
+    color: Color32,
+) {
+    let s = diameter / 43.0;
+    let pt = |x: f32, y: f32| egui::pos2(center.x + x * s, center.y + y * s);
+    let stroke = |w: f32| Stroke::new(w * s, color);
+    let fill_poly = |points: &[(f32, f32)]| {
+        let p = points.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>();
+        painter.add(egui::Shape::convex_polygon(p, color, Stroke::NONE));
+    };
+    match kind {
+        "send" => {
+            fill_poly(&[(-9.5, -8.5), (10.5, 0.0), (-3.0, 0.0)]);
+            fill_poly(&[(-3.0, 0.0), (10.5, 0.0), (-9.5, 8.5)]);
+        }
+        "add" => {
+            painter.line_segment([pt(-8.0, 0.0), pt(8.0, 0.0)], stroke(1.8));
+            painter.line_segment([pt(0.0, -8.0), pt(0.0, 8.0)], stroke(1.8));
+        }
+        "copy" => {
+            let back = egui::Rect::from_min_max(pt(-8.5, -8.5), pt(4.5, 5.5));
+            let front = egui::Rect::from_min_max(pt(-3.5, -3.5), pt(9.5, 9.5));
+            painter.rect_stroke(back, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
+            painter.rect_stroke(front, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
+        }
+        "edit" => {
+            painter.line_segment([pt(-7.0, 7.0), pt(6.5, -6.5)], stroke(2.9));
+            fill_poly(&[(-9.5, 9.5), (-7.0, 3.5), (-3.5, 7.0)]);
+        }
+        "delete" => {
+            painter.line_segment([pt(-7.0, -5.0), pt(7.0, -5.0)], stroke(1.8));
+            painter.line_segment([pt(-3.0, -8.0), pt(3.0, -8.0)], stroke(1.8));
+            let body = egui::Rect::from_min_max(pt(-5.0, -4.0), pt(5.0, 8.0));
+            painter.rect_stroke(body, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
+            painter.line_segment([pt(-2.2, 0.0), pt(2.2, 4.2)], stroke(1.7));
+            painter.line_segment([pt(2.2, 0.0), pt(-2.2, 4.2)], stroke(1.7));
+        }
+        "batch" => {
+            let check1 = vec![pt(-9.0, -4.0), pt(-6.0, -1.0), pt(-1.0, -6.5)];
+            let check2 = vec![pt(-9.0, 4.0), pt(-6.0, 7.0), pt(-1.0, 1.5)];
+            painter.add(egui::Shape::line(check1, stroke(1.8)));
+            painter.add(egui::Shape::line(check2, stroke(1.8)));
+            painter.line_segment([pt(2.0, -4.0), pt(9.0, -4.0)], stroke(1.8));
+            painter.line_segment([pt(2.0, 4.0), pt(9.0, 4.0)], stroke(1.8));
+        }
+        _ => {}
+    }
+}
+
+/// One-line, width-clipped tag label with every occurrence of the typed
+/// keyword painted in the warm highlight colour.
+fn quick_label_galley(
+    ui: &Ui,
+    text: &str,
+    query: &str,
+    max_width: f32,
+    normal: Color32,
+    highlight: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let font = view::font(15.0);
+    let max_width = max_width.max(24.0);
+    let chars: Vec<char> = text.chars().collect();
+    let mut end = chars.len();
+    let measure = |s: String| -> f32 {
+        ui.painter().layout_no_wrap(s, font.clone(), normal).size().x
+    };
+    if !chars.is_empty() && measure(chars.iter().collect()) > max_width {
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut sample: String = chars[..mid].iter().collect();
+            sample.push('…');
+            if measure(sample) <= max_width {
+                lo = mid;
             } else {
-                if self.settings.hotkey != self.hotkey_search_input && self.hotkey.has(0) {
-                    self.hotkey_saved[0] = false;
-                }
-                if self.settings.hotkey_add != self.hotkey_add_input && self.hotkey.has(1) {
-                    self.hotkey_saved[1] = false;
+                hi = mid - 1;
+            }
+        }
+        end = lo;
+    }
+    let mut shown: Vec<char> = chars[..end].to_vec();
+    if end < chars.len() {
+        shown.push('…');
+    }
+    let mut marks = vec![false; shown.len()];
+    let folded: Vec<char> = shown.iter().map(|c| c.to_ascii_lowercase()).collect();
+    for token in query.split_whitespace() {
+        let needle: Vec<char> = token
+            .chars()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if needle.is_empty() || needle.len() > folded.len() {
+            continue;
+        }
+        for start in 0..=(folded.len() - needle.len()) {
+            if folded[start..start + needle.len()] == needle[..] {
+                for mark in &mut marks[start..start + needle.len()] {
+                    *mark = true;
                 }
             }
         }
-        if let Some(toast) = &self.toast {
-            let color = match toast.kind {
-                ToastKind::Info => p.accent,
-                ToastKind::Success => Color32::from_rgb(56, 142, 60),
-                ToastKind::Warning => Color32::from_rgb(237, 108, 2),
-                ToastKind::Error => view::ERROR,
-            };
-            egui::Area::new(egui::Id::new("kuaite-toast"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(if p.dark {
-                            Color32::from_rgb(68, 69, 72)
-                        } else {
-                            Color32::from_rgb(50, 50, 52)
-                        })
-                        .stroke(Stroke::new(1.0, color))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(16, 10))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&toast.text).size(13.0).color(Color32::WHITE));
-                        });
-                });
-        }
     }
+    let mut job = egui::text::LayoutJob::default();
+    let mut start = 0usize;
+    while start < shown.len() {
+        let mut stop = start + 1;
+        while stop < shown.len() && marks[stop] == marks[start] {
+            stop += 1;
+        }
+        let mut fmt = egui::text::TextFormat::default();
+        fmt.font_id = font.clone();
+        fmt.color = if marks[start] { highlight } else { normal };
+        let part: String = shown[start..stop].iter().collect();
+        job.append(&part, 0.0, fmt);
+        start = stop;
+    }
+    ui.fonts(|f| f.layout_job(job))
+}
+
+fn settings_heading(ui: &mut Ui, title: &str, p: Palette) {
+    ui.label(RichText::new(title).size(14.5).strong().color(p.text));
+    ui.add_space(3.0);
+}
+
+fn setting_toggle_row(
+    ui: &mut Ui,
+    p: Palette,
+    title: &str,
+    desc: &str,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    let full_w = ui.available_width().max(180.0);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new((full_w - 54.0).max(120.0), 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width((full_w - 54.0).max(120.0));
+                ui.label(RichText::new(title).size(14.0).strong().color(p.text));
+                ui.label(RichText::new(desc).size(12.0).color(p.muted));
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if view::switch(ui, value).changed() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+/// Map egui's logical key to the name accepted by `hotkeys::parse`.
+fn hotkey_key_name(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::Space => "Space",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        _ => return None,
+    })
 }
 
 fn default_data_root() -> PathBuf {
@@ -3303,6 +4396,14 @@ impl eframe::App for KuaiTie {
         c.to_normalized_gamma_f32()
     }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Closing the OS window is intercepted and turned into "hide to tray"
+        // unless the user chose Quit or disabled background residence.
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_close(ctx);
+            return;
+        }
         if self.preferred_theme.is_none() {
             if let Some(system) = ctx.system_theme() {
                 let dark = system == egui::Theme::Dark;
@@ -3315,14 +4416,10 @@ impl eframe::App for KuaiTie {
         if let Some(dark) = self.preferred_theme {
             self.dark = dark;
         }
-        // Re-installing the palette every frame forces egui to rebuild its
-        // style objects on each repaint for no visual change.
         if self.applied_theme != Some(self.dark) {
             view::theme(ctx, self.dark);
             self.applied_theme = Some(self.dark);
         }
-        // Temporary diagnostics: KUAITE_DIAG=<file> appends one line per frame
-        // so a blank window can be told apart from "update never runs".
         if let Ok(path) = std::env::var("KUAITE_DIAG") {
             let line = format!(
                 "frame screen={:?} ppp={} items={} tags={} results={} startup_error={}\n",
@@ -3339,14 +4436,18 @@ impl eframe::App for KuaiTie {
             }
         }
         self.load_scroll_cleared(ctx);
+        self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
+        let p = view::palette(self.dark);
+
         if self.surface == Surface::Quick {
             if self.quick_center_pending {
                 let monitor = ctx.input(|i| i.viewport().monitor_size);
                 if let Some(m) = monitor {
-                    let x = ((m.x - 640.0) * 0.5).max(0.0);
-                    let y = ((m.y - 420.0) * 0.18).max(0.0);
+                    let height = if self.quick_expanded { 620.0_f32 } else { 324.0 };
+                    let x = ((m.x - 997.0) * 0.5).max(0.0);
+                    let y = ((m.y - height) * 0.16).max(0.0);
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
                     self.quick_center_pending = false;
                 }
@@ -3355,193 +4456,125 @@ impl eframe::App for KuaiTie {
             if self.quick_dirty {
                 self.refresh_quick();
             }
-            let p = view::palette(self.dark);
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
+                .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
                 .show(ctx, |ui| self.quick_view(ctx, ui));
             if let Some(toast) = &self.toast {
                 self.toast_overlay(ctx, toast, p);
             }
             return;
         }
+
         self.load_bodies();
         self.load_textures(ctx);
         self.keyboard(ctx);
-        let p = view::palette(self.dark);
-                egui::TopBottomPanel::top("kuaite-topbar")
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg)
-                            .inner_margin(Margin::symmetric(14, 10)),
-                    )
-                    .show(ctx, |ui| self.toolbar(ctx, ui));
-                egui::SidePanel::left("kuaite-sidebar")
-                    .resizable(true)
-                    .default_width(182.0)
-                    .width_range(148.0..=310.0)
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg)
-                            .inner_margin(Margin::symmetric(10, 8)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("快贴").size(18.0).strong());
-                            ui.label(RichText::new("KuaiTie").size(12.0).color(p.accent));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new("＋")
-                                            .frame(false)
-                                            .min_size(Vec2::splat(25.0)),
-                                    )
-                                    .on_hover_text("新建标签")
-                                    .clicked()
-                                {
-                                    self.tag_edit = None;
-                                    self.tag_form.clear();
-                                    self.dialog = Some(Dialog::Tag);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.mode == Mode::Tag,
-                                        egui::Button::new("✎")
-                                            .frame(false)
-                                            .min_size(Vec2::splat(25.0)),
-                                    )
-                                    .on_hover_text("修改当前标签")
-                                    .clicked()
-                                {
-                                    if let Some(code) = self
-                                        .tags
-                                        .iter()
-                                        .find(|(t, _)| t.code == self.tag_code)
-                                        .map(|(t, _)| t.code.clone())
-                                    {
-                                        self.tag_form = self.tag_label(&code);
-                                        self.tag_edit = Some(code);
-                                        self.dialog = Some(Dialog::Tag);
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        self.sidebar(ui);
-                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} 条 · {} 个标签",
-                                    self.items.len(),
-                                    self.tags.len()
-                                ))
-                                .size(11.0)
+
+        egui::TopBottomPanel::top("kuaite-titlebar")
+            .exact_height(80.0)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| self.titlebar(ctx, ui));
+
+        if !self.batch {
+            egui::SidePanel::left("kuaite-sidebar")
+                .resizable(false)
+                .exact_width(218.0)
+                .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+                .show(ctx, |ui| self.sidebar(ui));
+        } else {
+            egui::SidePanel::left("kuaite-sidebar-batch")
+                .resizable(false)
+                .exact_width(218.0)
+                .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+                .show(ctx, |ui| {
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(RichText::new("批量编辑").size(17.0).strong().color(p.text));
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new(format!("已选 {} 条记录", self.batch_ids.len()))
+                                .size(13.0)
                                 .color(p.muted),
+                        );
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("批量设置标签").color(p.on_accent))
+                                    .fill(p.accent)
+                                    .corner_radius(CornerRadius::same(7)),
                             )
-                            .on_hover_text("本地 SQLite 存储 · 独立于 uTools");
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("本地资料库  ›").size(11.5).color(p.muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("数据完整性检查与回收信息")
-                                .clicked()
-                            {
-                                self.view = if self.view == ViewMode::Trash {
-                                    ViewMode::Normal
-                                } else {
-                                    ViewMode::Trash
-                                };
-                                self.scroll_reset = true;
-                            }
-                            ui.add_space(2.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "{}  {}",
-                                            if self.settings.auto_paste {
-                                                "粘贴模式"
-                                            } else {
-                                                "仅复制模式"
-                                            },
-                                            if self.hotkey_saved.iter().all(|ok| *ok) { "●" } else { "!" }
-                                        ))
-                                        .size(11.5)
-                                        .color(p.muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("点击打开粘贴与全局热键设置")
-                                .clicked()
-                            {
-                                self.show_help = true;
-                            }
-                        });
-                    });
-                egui::SidePanel::right("kuaite-actions")
-                    .exact_width(70.0)
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg)
-                            .inner_margin(Margin::symmetric(8, 16)),
-                    )
-                    .show(ctx, |ui| self.right_rail(ctx, ui));
-                egui::TopBottomPanel::bottom("kuaite-status")
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg)
-                            .inner_margin(Margin::symmetric(14, 5)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            let context = match self.mode {
-                                Mode::All => "全部".to_string(),
-                                Mode::Untagged => "无标签".to_string(),
-                                Mode::Tag => format!("标签 · {}", self.tag_label(&self.tag_code)),
-                            };
-                            ui.label(RichText::new(context).size(11.5).color(p.muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(if self.query.is_empty() {
-                                        "Enter 粘贴 · Ctrl+C 仅复制 · Ctrl+E 编辑 · Ctrl+N 新增"
-                                            .to_string()
-                                    } else {
-                                        format!("匹配 {} 条 · Esc 清除搜索", self.results.len())
-                                    })
-                                    .size(11.0)
-                                    .color(p.muted),
-                                );
-                            });
-                        });
-                    });
-                egui::CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg)
-                            .inner_margin(Margin::symmetric(8, 8)),
-                    )
-                    .show(ctx, |ui| {
-                        if let Some(err) = &self.startup_error {
-                            view::status_banner(
-                                ui,
-                                "无法打开本地资料库",
-                                &format!(
-                                    "{err}。原始文件没有被修改。请检查目录权限或使用其他数据目录。"
-                                ),
-                                p,
-                            );
-                        } else if self.batch {
-                            self.batch_list(ui);
-                        } else {
-                            self.main_view(ctx, ui);
+                            .clicked()
+                        {
+                            self.batch_form.clear();
+                            self.batch_tag_query.clear();
+                            self.dialog = Some(Dialog::Batch);
                         }
                     });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        if ui.button("全选当前结果").clicked() {
+                            for slot in &self.results {
+                                if let Some(b) = self.items.get(*slot) {
+                                    self.batch_ids.insert(b.id.clone());
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        if ui.button("退出批量").clicked() {
+                            self.batch = false;
+                            self.batch_ids.clear();
+                        }
+                    });
+                });
+        }
+
+        egui::SidePanel::right("kuaite-actions")
+            .resizable(false)
+            .exact_width(92.0)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| self.right_rail(ctx, ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin {
+                        left: 3,
+                        right: 15,
+                        top: 2,
+                        bottom: 8,
+                    }),
+            )
+            .show(ctx, |ui| {
+                if let Some(err) = &self.startup_error {
+                    view::status_banner(
+                        ui,
+                        "无法打开本地资料库",
+                        &format!(
+                            "{err}。原始文件没有被修改。请检查目录权限或使用其他数据目录。"
+                        ),
+                        p,
+                    );
+                } else if self.batch {
+                    self.batch_list(ui);
+                } else {
+                    self.main_view(ctx, ui);
+                }
+            });
+
         self.tag_menus(ctx);
         self.dialogs(ctx);
+        self.main_menu(ctx);
         self.overlays(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

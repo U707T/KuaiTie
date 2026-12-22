@@ -5,6 +5,8 @@ mod hotkeys;
 #[cfg(feature = "desktop")]
 mod platform;
 #[cfg(feature = "desktop")]
+mod tray;
+#[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]
 mod view;
@@ -49,8 +51,9 @@ fn main() -> anyhow::Result<()> {
             eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_title("KuaiTie · 快贴")
-                    .with_inner_size([1000.0, 680.0])
-                    .with_min_inner_size([720.0, 480.0])
+                    .with_decorations(false)
+                    .with_inner_size([1010.0, 739.0])
+                    .with_min_inner_size([760.0, 540.0])
                     .with_icon(icon),
                 renderer,
                 ..Default::default()
