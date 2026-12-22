@@ -144,14 +144,8 @@ struct ImageDraft {
 struct QuickRow {
     id: String,
     badge: Option<String>,
+    tags: Vec<String>,
     text: String,
-}
-/// Result of the pure quick-list computation: at most six rows plus the total
-/// match count used by the original "共搜索到 N 条记录，查看更多..." footer.
-struct QuickList {
-    rows: Vec<QuickRow>,
-    total: usize,
-    truncated: bool,
 }
 impl ImageDraft {
     fn new(rgba: Vec<u8>, width: usize, height: usize, png: Vec<u8>, mime: &'static str) -> Self {
@@ -286,12 +280,18 @@ pub struct KuaiTie {
     quick_total: usize,
     quick_truncated: bool,
     quick_selected: usize,
+    /// Tag code selected in the quick bar ("" = all tags). Clicking a tag
+    /// chip or pressing Tab cycles the tag filter, like uTools tag search.
+    quick_tag: String,
     quick_focus: bool,
     quick_dirty: bool,
     quick_scroll_to_selected: bool,
     /// Size/level state of the single OS window. One viewport is resized and
     /// retitled when switching between the compact and full surfaces.
     window_quick: Option<bool>,
+    /// One-shot request to center the quick palette near the top of the
+    /// monitor on first show.
+    quick_center_pending: bool,
     focus_search: bool,
     scroll_to_selected: bool,
     scroll_reset: bool,
@@ -412,10 +412,12 @@ impl KuaiTie {
             quick_total: 0,
             quick_truncated: false,
             quick_selected: 0,
+            quick_tag: String::new(),
             quick_focus: false,
             quick_dirty: false,
             quick_scroll_to_selected: false,
             window_quick: None,
+            quick_center_pending: false,
             focus_search: true,
             scroll_to_selected: false,
             scroll_reset: true,
@@ -544,8 +546,9 @@ impl KuaiTie {
     /// these few prefixes plus the total count (which SQL already computed).
     fn refresh_quick(&mut self) {
         let q = self.quick_query.trim().to_string();
-        if q.is_empty() {
-            // Original `handleMainPush` returns nothing for an empty query.
+        if q.is_empty() && self.quick_tag.is_empty() {
+            // Original `handleMainPush` returns nothing for an empty query;
+            // selecting a tag chip alone still lists that tag's notes.
             self.quick_rows.clear();
             self.quick_total = 0;
             self.quick_truncated = false;
@@ -554,7 +557,7 @@ impl KuaiTie {
         }
         let fetched: Result<(Vec<String>, HashMap<String, String>)> = (|| {
             let e = self.engine.as_ref().ok_or_else(|| anyhow!("本地资料库不可用"))?;
-            let matched = e.search_ids(&q, "", usize::MAX)?;
+            let matched = e.search_ids(&q, &self.quick_tag, usize::MAX)?;
             let head: Vec<String> = matched.iter().take(view::QUICK_ROWS).cloned().collect();
             let text_ids: Vec<String> = head
                 .iter()
@@ -601,9 +604,15 @@ impl KuaiTie {
                     .map(|body| body.chars().take(200).collect::<String>())
                     .unwrap_or_default()
             };
+            let tags: Vec<String> = brief
+                .tags
+                .iter()
+                .map(|code| self.tag_label(code))
+                .collect();
             rows.push(QuickRow {
                 id: id.clone(),
                 badge,
+                tags,
                 text,
             });
         }
@@ -1416,6 +1425,7 @@ impl KuaiTie {
     /// Switch the single window to the full library surface.
     fn show_full_surface(&mut self, ctx: &egui::Context) {
         self.surface = Surface::Main;
+        self.quick_center_pending = false;
         if self.window_quick != Some(false) {
             self.window_quick = Some(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
@@ -1433,6 +1443,7 @@ impl KuaiTie {
         self.batch = false;
         self.menu_note = None;
         self.quick_query.clear();
+        self.quick_tag.clear();
         self.quick_selected = 0;
         self.quick_focus = true;
         self.quick_scroll_to_selected = false;
@@ -1442,6 +1453,10 @@ impl KuaiTie {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快速搜索".into()));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(640.0, 420.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(460.0, 300.0)));
+            // Floating bar near the top-center of the monitor, like uTools'
+            // main-push window. The next frame's viewport info has the final
+            // monitor size; centering is applied once below if available.
+            self.quick_center_pending = true;
         }
         self.refresh_quick();
         self.show_main_window(ctx);
@@ -1469,12 +1484,26 @@ impl KuaiTie {
             )
         });
         let new_shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N));
+        let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
         let (j, k) = ctx.input(|i| {
             (
                 i.key_pressed(Key::J) && !i.modifiers.ctrl && !i.modifiers.alt,
                 i.key_pressed(Key::K) && !i.modifiers.ctrl && !i.modifiers.alt,
             )
         });
+        if tab {
+            // Cycle tag filter: all -> each tag -> all. This is the keyboard
+            // equivalent of uTools' feature/tag sub-menu inside quick search.
+            let codes: Vec<String> = self.tags.iter().map(|(t, _)| t.code.clone()).collect();
+            let current = codes.iter().position(|c| c == &self.quick_tag);
+            self.quick_tag = match current {
+                None => codes.first().cloned().unwrap_or_default(),
+                Some(i) if i + 1 < codes.len() => codes[i + 1].clone(),
+                _ => String::new(),
+            };
+            self.quick_selected = 0;
+            self.quick_dirty = true;
+        }
         if new_shortcut {
             self.leave_quick(ctx);
             self.open_new();
@@ -2970,7 +2999,7 @@ impl KuaiTie {
     fn quick_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
         let mut leave = false;
-        let empty_query = self.quick_query.trim().is_empty();
+        let empty_query = self.quick_query.trim().is_empty() && self.quick_tag.is_empty();
         Frame::new()
             .fill(p.bg)
             .inner_margin(Margin::symmetric(14, 12))
@@ -2992,7 +3021,7 @@ impl KuaiTie {
                     [ui.available_width(), 34.0],
                     TextEdit::singleline(&mut self.quick_query)
                         .id(egui::Id::new(QUICK_SEARCH_ID))
-                        .hint_text("搜索正文或备注，空格分隔多个词…")
+                        .hint_text("搜索正文或备注，Tab 切换标签筛选…")
                         .margin(Margin::symmetric(10, 6)),
                 );
                 if self.quick_focus {
@@ -3004,7 +3033,33 @@ impl KuaiTie {
                     self.quick_scroll_to_selected = false;
                     self.quick_dirty = true;
                 }
-                ui.add_space(6.0);
+                // Tag chips: clicking filters the quick list by that tag;
+                // "全部" clears the filter. This is the floating-bar version
+                // of uTools' tag feature list.
+                let mut new_tag: Option<String> = None;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if view::chip(ui, "全部", if self.quick_tag.is_empty() { p.accent } else { p.muted }).clicked() {
+                        new_tag = Some(String::new());
+                    }
+                    let tags: Vec<(String, String)> = self
+                        .tags
+                        .iter()
+                        .map(|(t, _)| (t.code.clone(), t.name.clone()))
+                        .collect();
+                    for (code, name) in tags.into_iter().take(18) {
+                        let selected = self.quick_tag == code;
+                        if view::chip(ui, &name, if selected { p.accent } else { p.muted }).clicked() {
+                            new_tag = Some(if selected { String::new() } else { code });
+                        }
+                    }
+                });
+                if let Some(code) = new_tag {
+                    self.quick_tag = code;
+                    self.quick_selected = 0;
+                    self.quick_dirty = true;
+                }
+                ui.add_space(4.0);
                 ui.separator();
             });
         if leave {
@@ -3063,6 +3118,14 @@ impl KuaiTie {
                                         .truncate(),
                                 );
                             });
+                            if !row.tags.is_empty() {
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for tag in &row.tags {
+                                        let _ = view::chip(ui, &format!("#{tag}"), p.muted);
+                                    }
+                                });
+                            }
                         })
                         .response
                         .interact(egui::Sense::click());
@@ -3102,7 +3165,7 @@ impl KuaiTie {
         ui.add_space(2.0);
         if !empty_query && !self.quick_rows.is_empty() {
             ui.label(
-                RichText::new(format!("{} 条匹配 · Enter 粘贴 · ↑↓ 选择 · Esc 关闭", self.quick_total))
+                RichText::new(format!("{} 条匹配 · Enter 粘贴 · ↑↓ 选择 · Tab 切换标签 · Esc 关闭", self.quick_total))
                     .size(11.0)
                     .color(p.muted),
             );
@@ -3142,7 +3205,7 @@ impl KuaiTie {
             let mut open = self.show_help;
             let mut apply_hotkey = false;
             egui::Window::new("KuaiTie 快捷键与设置").collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
-                ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("快速搜索热键（默认 Ctrl+Alt+Space）打开紧凑搜索窗：只查正文和备注，最多显示 6 条，Enter 粘贴；再按一次隐藏。");
+                ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("快速搜索热键（默认 Ctrl+Alt+Space）打开紧凑悬浮搜索条：只查正文和备注，最多显示 6 条，可点标签或 Tab 切换标签筛选，Enter 粘贴；再按一次隐藏。");
                 ui.label("添加快捷热键（默认 Ctrl+Alt+N）直接打开新增记录表单。");
                 ui.label("Enter：复制选中记录并发送 Ctrl+V；Esc：清除搜索或隐藏窗口。");
                 ui.label("↑ ↓ ← →：切换记录；Ctrl+C：仅复制，不自动粘贴；双击：执行粘贴。");
@@ -3279,6 +3342,15 @@ impl eframe::App for KuaiTie {
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
         if self.surface == Surface::Quick {
+            if self.quick_center_pending {
+                let monitor = ctx.input(|i| i.viewport().monitor_size);
+                if let Some(m) = monitor {
+                    let x = ((m.x - 640.0) * 0.5).max(0.0);
+                    let y = ((m.y - 420.0) * 0.18).max(0.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                    self.quick_center_pending = false;
+                }
+            }
             self.quick_keyboard(ctx);
             if self.quick_dirty {
                 self.refresh_quick();
