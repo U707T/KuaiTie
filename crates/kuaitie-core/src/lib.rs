@@ -2008,12 +2008,8 @@ impl Engine {
                 params![id, tag, rank as i64],
             )?;
         }
-        if let Err(err) = tx.commit() {
-            if let Some(path) = new_blob.take() {
-                let _ = fs::remove_file(path);
-            }
-            return Err(err);
-        }
+        // No blob is written by a text edit, so nothing to clean up on failure.
+        tx.commit()?;
         if let Some(digest) = drop_digest {
             let _ = fs::remove_file(self.attachment_file(&digest));
         }
