@@ -544,7 +544,9 @@ impl KuaiTie {
                     .enumerate()
                     .map(|(n, i)| (i.id.as_str(), n))
                     .collect();
-                ids.iter().filter_map(|id| positions.get(id.as_str()).copied()).collect()
+                ids.iter()
+                    .filter_map(|id| positions.get(id.as_str()).copied())
+                    .collect()
             }
             Some(Err(err)) => {
                 self.error("搜索失败", err);
@@ -593,7 +595,10 @@ impl KuaiTie {
         self.quick_dirty = false;
     }
     fn result_at(&self, index: usize) -> Option<Item> {
-        let brief = self.results.get(index).and_then(|slot| self.items.get(*slot))?;
+        let brief = self
+            .results
+            .get(index)
+            .and_then(|slot| self.items.get(*slot))?;
         self.item_from_brief(brief).or_else(|| {
             // Not on the cached page (e.g. keyboard navigation after "load
             // more"): fetch just this one note directly from SQLite.
@@ -607,18 +612,21 @@ impl KuaiTie {
         if brief.kind == "image" {
             Some(brief.to_item(String::new()))
         } else {
-            self.bodies.get(&brief.id).map(|body| brief.to_item(body.clone()))
+            self.bodies
+                .get(&brief.id)
+                .map(|body| brief.to_item(body.clone()))
         }
     }
     /// Resolve a note by id using the metadata projection and the body cache.
     fn item_by_id(&self, id: &str) -> Option<Item> {
         let brief = self.items.iter().find(|b| b.id == id)?;
-        self.item_from_brief(brief).or_else(|| {
-            self.engine.as_ref()?.get_item(id).ok().flatten()
-        })
+        self.item_from_brief(brief)
+            .or_else(|| self.engine.as_ref()?.get_item(id).ok().flatten())
     }
     fn result_brief(&self, index: usize) -> Option<&ItemBrief> {
-        self.results.get(index).and_then(|slot| self.items.get(*slot))
+        self.results
+            .get(index)
+            .and_then(|slot| self.items.get(*slot))
     }
     fn position_of(&self, id: &str) -> Option<usize> {
         self.results
@@ -914,7 +922,11 @@ impl KuaiTie {
         // Editing loads the single note directly from SQLite, so notes that
         // are not on the current page (and therefore have no cached body)
         // can still be edited without a full-library reload.
-        let item = match self.engine.as_ref().and_then(|e| e.get_item(id).ok().flatten()) {
+        let item = match self
+            .engine
+            .as_ref()
+            .and_then(|e| e.get_item(id).ok().flatten())
+        {
             Some(item) => item,
             None => return,
         };
@@ -1426,12 +1438,8 @@ impl KuaiTie {
             324.0
         };
         // Lower the minimum before shrinking, then pin it to the new height.
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
-            997.0, 200.0,
-        )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-            997.0, height,
-        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(997.0, 200.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(997.0, height)));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
             997.0, height,
         )));
@@ -1448,18 +1456,18 @@ impl KuaiTie {
     fn show_main_window(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            if self.window_pinned {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            },
-        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.window_pinned {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.request_repaint();
     }
@@ -1472,12 +1480,8 @@ impl KuaiTie {
             self.window_quick = Some(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
-                760.0, 540.0,
-            )));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                1010.0, 739.0,
-            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(760.0, 540.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1010.0, 739.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快贴".into()));
         }
         self.show_main_window(ctx);
@@ -1500,9 +1504,7 @@ impl KuaiTie {
         if self.window_quick != Some(true) {
             self.window_quick = Some(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                "KuaiTie · 搜索".into(),
-            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 搜索".into()));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
             self.quick_center_pending = true;
         }
@@ -1697,9 +1699,9 @@ impl KuaiTie {
                 }
                 if del_shortcut {
                     let id = match self.result_at(self.selected) {
-                Some(item) => item.id.clone(),
-                None => return,
-            };
+                        Some(item) => item.id.clone(),
+                        None => return,
+                    };
                     self.delete_confirm(vec![id]);
                     return;
                 }
@@ -1733,21 +1735,19 @@ impl KuaiTie {
                         ui.set_min_width(222.0);
                         ui.label(RichText::new("KuaiTie · 快贴").size(11.5).color(p.muted));
                         ui.add_space(2.0);
-                        let mut item = |ui: &mut Ui,
-                                        label: &str,
-                                        key: &'static str,
-                                        danger: bool| {
-                            let color = if danger { view::ERROR } else { p.text };
-                            let r = ui.add(
-                                egui::Button::new(RichText::new(label).size(13.5).color(color))
-                                    .frame(false)
-                                    .min_size(Vec2::new(222.0, 32.0))
-                                    .corner_radius(CornerRadius::same(5)),
-                            );
-                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                action = Some(key);
-                            }
-                        };
+                        let mut item =
+                            |ui: &mut Ui, label: &str, key: &'static str, danger: bool| {
+                                let color = if danger { view::ERROR } else { p.text };
+                                let r = ui.add(
+                                    egui::Button::new(RichText::new(label).size(13.5).color(color))
+                                        .frame(false)
+                                        .min_size(Vec2::new(222.0, 32.0))
+                                        .corner_radius(CornerRadius::same(5)),
+                                );
+                                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    action = Some(key);
+                                }
+                            };
                         item(ui, "打开数据目录", "data", false);
                         item(ui, "导入 uTools / KuaiTie 备份…", "import", false);
                         item(ui, "导出 JSON 备份", "export_json", false);
@@ -1793,7 +1793,9 @@ impl KuaiTie {
                 if let Err(e) = std::fs::create_dir_all(&root) {
                     self.storage_warning = Some(e.to_string());
                 }
-                let _ = std::process::Command::new("explorer.exe").arg(&root).spawn();
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&root)
+                    .spawn();
             }
             "import" => {
                 let picked = rfd::FileDialog::new()
@@ -1917,7 +1919,11 @@ impl KuaiTie {
             let center = egui::pos2(rect.right() - offset, rect.top() + 36.0);
             let hit = egui::Rect::from_center_size(center, Vec2::splat(34.0));
             let resp = ui
-                .interact(hit, ui.id().with(("kuaite-title-icon", kind)), egui::Sense::click())
+                .interact(
+                    hit,
+                    ui.id().with(("kuaite-title-icon", kind)),
+                    egui::Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.hovered() {
                 painter.rect_filled(hit, CornerRadius::same(4), p.tag_hover);
@@ -1962,11 +1968,7 @@ impl KuaiTie {
                 let excludes_search = !search_rect.expand(4.0).contains(pos);
                 let excludes_logo = !logo_rect.expand(4.0).contains(pos);
                 let excludes_buttons = pos.x < rect.right() - 258.0;
-                if rect.contains(pos)
-                    && excludes_search
-                    && excludes_logo
-                    && excludes_buttons
-                {
+                if rect.contains(pos) && excludes_search && excludes_logo && excludes_buttons {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
             }
@@ -2069,9 +2071,7 @@ impl KuaiTie {
                         } else {
                             p.muted
                         };
-                        let galley = ui.fonts(|f| {
-                            f.layout(name, view::font(13.0), color, wrap_w)
-                        });
+                        let galley = ui.fonts(|f| f.layout(name, view::font(13.0), color, wrap_w));
                         painter.galley(
                             egui::pos2(row.left() + 16.0, row.top() + 8.0),
                             galley,
@@ -2109,7 +2109,10 @@ impl KuaiTie {
         );
         for x in [panel.left() + 52.0, panel.left() + 90.0] {
             painter.line_segment(
-                [egui::pos2(x, footer_rect.top() + 13.0), egui::pos2(x, footer_rect.bottom() - 13.0)],
+                [
+                    egui::pos2(x, footer_rect.top() + 13.0),
+                    egui::pos2(x, footer_rect.bottom() - 13.0),
+                ],
                 Stroke::new(1.0_f32, p.line),
             );
         }
@@ -2128,7 +2131,11 @@ impl KuaiTie {
             let center = egui::pos2(panel.left() + dx, footer_rect.center().y);
             let hit = egui::Rect::from_center_size(center, Vec2::splat(32.0));
             let resp = ui
-                .interact(hit, ui.id().with(("kuaite-sidebar-footer", kind)), egui::Sense::click())
+                .interact(
+                    hit,
+                    ui.id().with(("kuaite-sidebar-footer", kind)),
+                    egui::Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.hovered() && enabled {
                 painter.rect_filled(hit, CornerRadius::same(6), p.tag_hover);
@@ -2353,7 +2360,10 @@ impl KuaiTie {
         let page_end = (page_start + view::PAGE).min(total);
         let rows: Vec<(usize, ItemBrief, String)> = (0..total)
             .filter_map(|idx| {
-                let brief = self.results.get(idx).and_then(|slot| self.items.get(*slot))?;
+                let brief = self
+                    .results
+                    .get(idx)
+                    .and_then(|slot| self.items.get(*slot))?;
                 let title = if brief.kind == "image" {
                     if brief.remark.is_empty() {
                         "（无备注图片）".to_string()
@@ -2439,7 +2449,11 @@ impl KuaiTie {
             let center = egui::pos2(cx, cy);
             let hit = egui::Rect::from_center_size(center, Vec2::splat(46.0));
             let resp = ui
-                .interact(hit, ui.id().with(("kuaite-rail", kind)), egui::Sense::click())
+                .interact(
+                    hit,
+                    ui.id().with(("kuaite-rail", kind)),
+                    egui::Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if enabled || (kind == "batch" && self.batch) {
                 painter.circle_filled(
@@ -3032,6 +3046,7 @@ impl KuaiTie {
     }
     fn reset_hotkeys(&mut self) {
         let old_search = self.settings.hotkey.clone();
+        let old_add = self.settings.hotkey_add.clone();
         let ok_search = self
             .hotkey
             .register(0, crate::hotkeys::DEFAULT_SEARCH_HOTKEY)
@@ -3049,11 +3064,13 @@ impl KuaiTie {
             self.hotkey_message = Some("已恢复默认快捷键".into());
             self.toast(ToastKind::Success, "已恢复默认快捷键");
         } else {
-            if ok_search && old_search != crate::hotkeys::DEFAULT_SEARCH_HOTKEY {
+            if old_search != crate::hotkeys::DEFAULT_SEARCH_HOTKEY {
                 let _ = self.hotkey.register(0, &old_search);
             }
-            self.hotkey_message =
-                Some("默认快捷键被其他程序占用，未恢复；原有设置保持不变".into());
+            if old_add != crate::hotkeys::DEFAULT_ADD_HOTKEY {
+                let _ = self.hotkey.register(1, &old_add);
+            }
+            self.hotkey_message = Some("默认快捷键被其他程序占用，未恢复；原有设置保持不变".into());
             self.toast(ToastKind::Warning, "无法恢复默认快捷键，原设置保留");
         }
     }
@@ -3073,16 +3090,21 @@ impl KuaiTie {
                 ui.label(RichText::new(desc).size(12.0).color(p.muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if capturing { "请按下快捷键…" } else { value.as_str() };
-                let button = egui::Button::new(RichText::new(label).size(13.0).color(if capturing {
-                    p.on_accent
+                let label = if capturing {
+                    "请按下快捷键…"
                 } else {
-                    p.text
-                }))
-                .fill(if capturing { p.accent } else { p.input })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(164.0, 34.0));
+                    value.as_str()
+                };
+                let button =
+                    egui::Button::new(RichText::new(label).size(13.0).color(if capturing {
+                        p.on_accent
+                    } else {
+                        p.text
+                    }))
+                    .fill(if capturing { p.accent } else { p.input })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(164.0, 34.0));
                 if ui
                     .add(button)
                     .on_hover_text("点击后直接按下新快捷键；Esc 取消")
@@ -3096,9 +3118,13 @@ impl KuaiTie {
                     Color32::from_rgb(237, 108, 2)
                 };
                 ui.label(
-                    RichText::new(if active { "● 已生效" } else { "● 未生效" })
-                        .size(11.5)
-                        .color(dot_color),
+                    RichText::new(if active {
+                        "● 已生效"
+                    } else {
+                        "● 未生效"
+                    })
+                    .size(11.5)
+                    .color(dot_color),
                 );
             });
         });
@@ -3405,7 +3431,9 @@ impl KuaiTie {
         if open_dir {
             let root = self.data_root.clone();
             let _ = std::fs::create_dir_all(&root);
-            let _ = std::process::Command::new("explorer.exe").arg(&root).spawn();
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&root)
+                .spawn();
         }
         if import {
             self.dialog = None;
@@ -3785,15 +3813,25 @@ impl KuaiTie {
             Vec2::splat(40.0),
         );
         let avatar_resp = ui
-            .interact(avatar, ui.id().with("kuaite-quick-avatar"), egui::Sense::click())
+            .interact(
+                avatar,
+                ui.id().with("kuaite-quick-avatar"),
+                egui::Sense::click(),
+            )
             .on_hover_text("设置");
         painter.circle_filled(avatar.center(), 20.0, Color32::from_rgb(246, 246, 248));
-        painter.circle_stroke(avatar.center(), 19.5, Stroke::new(1.0_f32, Color32::from_rgb(222, 223, 230)));
+        painter.circle_stroke(
+            avatar.center(),
+            19.5,
+            Stroke::new(1.0_f32, Color32::from_rgb(222, 223, 230)),
+        );
         let person = Color32::from_rgb(46, 47, 54);
         painter.circle_filled(avatar.center() + Vec2::new(0.0, -4.0), 6.5, person);
-        painter
-            .with_clip_rect(avatar)
-            .circle_filled(avatar.center() + Vec2::new(0.0, 15.0), 12.0, person);
+        painter.with_clip_rect(avatar).circle_filled(
+            avatar.center() + Vec2::new(0.0, 15.0),
+            12.0,
+            person,
+        );
         if avatar_resp.clicked() {
             self.show_full_surface(ctx);
             self.open_settings_dialog(ctx);
@@ -3805,7 +3843,11 @@ impl KuaiTie {
         }
         let query = self.quick_query.trim().to_string();
         let total = self.tag_matches.len();
-        let heading = if query.is_empty() { "全部标签" } else { "搜索结果" };
+        let heading = if query.is_empty() {
+            "全部标签"
+        } else {
+            "搜索结果"
+        };
         painter.text(
             egui::pos2(rect.left() + 16.0, rect.top() + 82.0),
             Align2::LEFT_CENTER,
@@ -3823,7 +3865,11 @@ impl KuaiTie {
             egui::pos2(rect.right() - 24.0, rect.top() + 96.0),
         );
         let toggle = ui
-            .interact(toggle_rect, ui.id().with("kuaite-quick-expand"), egui::Sense::click())
+            .interact(
+                toggle_rect,
+                ui.id().with("kuaite-quick-expand"),
+                egui::Sense::click(),
+            )
             .on_hover_text("展开或收起全部匹配标签");
         painter.text(
             egui::pos2(toggle_rect.right(), toggle_rect.center().y),
@@ -3854,7 +3900,11 @@ impl KuaiTie {
             );
             return;
         }
-        let shown = if self.quick_expanded { total } else { total.min(16) };
+        let shown = if self.quick_expanded {
+            total
+        } else {
+            total.min(16)
+        };
         let rows = shown.div_ceil(8);
         let selected = self.quick_selected;
         let scroll_to_selected = self.quick_scroll_to_selected;
@@ -3929,19 +3979,10 @@ impl KuaiTie {
                         );
                         view::brand_icon(&painter, icon_rect, true);
                         let name = tag.name.replace(['\r', '\n'], " ");
-                        let galley = quick_label_galley(
-                            ui,
-                            &name,
-                            &query,
-                            cell_w - 8.0,
-                            p.text,
-                            highlight,
-                        );
+                        let galley =
+                            quick_label_galley(ui, &name, &query, cell_w - 8.0, p.text, highlight);
                         painter.galley(
-                            egui::pos2(
-                                cell.center().x - galley.size().x / 2.0,
-                                cell.top() + 66.0,
-                            ),
+                            egui::pos2(cell.center().x - galley.size().x / 2.0, cell.top() + 66.0),
                             galley,
                             p.text,
                         );
@@ -4004,7 +4045,11 @@ impl KuaiTie {
 
 fn mix_color(a: Color32, b: Color32, amount: f32) -> Color32 {
     let t = amount.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let mix = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
@@ -4194,8 +4239,18 @@ fn paint_action_icon(
         "copy" => {
             let back = egui::Rect::from_min_max(pt(-8.5, -8.5), pt(4.5, 5.5));
             let front = egui::Rect::from_min_max(pt(-3.5, -3.5), pt(9.5, 9.5));
-            painter.rect_stroke(back, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
-            painter.rect_stroke(front, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(1),
+                stroke(1.8),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                front,
+                CornerRadius::same(1),
+                stroke(1.8),
+                egui::StrokeKind::Inside,
+            );
         }
         "edit" => {
             painter.line_segment([pt(-7.0, 7.0), pt(6.5, -6.5)], stroke(2.9));
@@ -4205,7 +4260,12 @@ fn paint_action_icon(
             painter.line_segment([pt(-7.0, -5.0), pt(7.0, -5.0)], stroke(1.8));
             painter.line_segment([pt(-3.0, -8.0), pt(3.0, -8.0)], stroke(1.8));
             let body = egui::Rect::from_min_max(pt(-5.0, -4.0), pt(5.0, 8.0));
-            painter.rect_stroke(body, CornerRadius::same(1), stroke(1.8), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(1),
+                stroke(1.8),
+                egui::StrokeKind::Inside,
+            );
             painter.line_segment([pt(-2.2, 0.0), pt(2.2, 4.2)], stroke(1.7));
             painter.line_segment([pt(2.2, 0.0), pt(-2.2, 4.2)], stroke(1.7));
         }
@@ -4236,7 +4296,10 @@ fn quick_label_galley(
     let chars: Vec<char> = text.chars().collect();
     let mut end = chars.len();
     let measure = |s: String| -> f32 {
-        ui.painter().layout_no_wrap(s, font.clone(), normal).size().x
+        ui.painter()
+            .layout_no_wrap(s, font.clone(), normal)
+            .size()
+            .x
     };
     if !chars.is_empty() && measure(chars.iter().collect()) > max_width {
         let mut lo = 0usize;
@@ -4260,10 +4323,7 @@ fn quick_label_galley(
     let mut marks = vec![false; shown.len()];
     let folded: Vec<char> = shown.iter().map(|c| c.to_ascii_lowercase()).collect();
     for token in query.split_whitespace() {
-        let needle: Vec<char> = token
-            .chars()
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
+        let needle: Vec<char> = token.chars().map(|c| c.to_ascii_lowercase()).collect();
         if needle.is_empty() || needle.len() > folded.len() {
             continue;
         }
@@ -4297,13 +4357,7 @@ fn settings_heading(ui: &mut Ui, title: &str, p: Palette) {
     ui.add_space(3.0);
 }
 
-fn setting_toggle_row(
-    ui: &mut Ui,
-    p: Palette,
-    title: &str,
-    desc: &str,
-    value: &mut bool,
-) -> bool {
+fn setting_toggle_row(ui: &mut Ui, p: Palette, title: &str, desc: &str, value: &mut bool) -> bool {
     let mut changed = false;
     let full_w = ui.available_width().max(180.0);
     ui.horizontal(|ui| {
@@ -4431,7 +4485,11 @@ impl eframe::App for KuaiTie {
                 self.startup_error.is_some()
             );
             use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
                 let _ = f.write_all(line.as_bytes());
             }
         }
@@ -4445,7 +4503,11 @@ impl eframe::App for KuaiTie {
             if self.quick_center_pending {
                 let monitor = ctx.input(|i| i.viewport().monitor_size);
                 if let Some(m) = monitor {
-                    let height = if self.quick_expanded { 620.0_f32 } else { 324.0 };
+                    let height = if self.quick_expanded {
+                        620.0_f32
+                    } else {
+                        324.0
+                    };
                     let x = ((m.x - 997.0) * 0.5).max(0.0);
                     let y = ((m.y - height) * 0.16).max(0.0);
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
@@ -4545,24 +4607,18 @@ impl eframe::App for KuaiTie {
             .show(ctx, |ui| self.right_rail(ctx, ui));
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(Margin {
-                        left: 3,
-                        right: 15,
-                        top: 2,
-                        bottom: 8,
-                    }),
-            )
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 3,
+                        right: 33,
+                top: 2,
+                bottom: 8,
+            }))
             .show(ctx, |ui| {
                 if let Some(err) = &self.startup_error {
                     view::status_banner(
                         ui,
                         "无法打开本地资料库",
-                        &format!(
-                            "{err}。原始文件没有被修改。请检查目录权限或使用其他数据目录。"
-                        ),
+                        &format!("{err}。原始文件没有被修改。请检查目录权限或使用其他数据目录。"),
                         p,
                     );
                 } else if self.batch {

@@ -47,8 +47,8 @@ fn main() -> anyhow::Result<()> {
         // forces one backend for troubleshooting.
         let forced = std::env::var("KUAITE_RENDERER").unwrap_or_default();
         let prefer_wgpu = forced != "glow";
-        let make_options = |renderer: eframe::Renderer, icon: eframe::egui::IconData| {
-            eframe::NativeOptions {
+        let make_options =
+            |renderer: eframe::Renderer, icon: eframe::egui::IconData| eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_title("KuaiTie · 快贴")
                     .with_decorations(false)
@@ -57,9 +57,12 @@ fn main() -> anyhow::Result<()> {
                     .with_icon(icon),
                 renderer,
                 ..Default::default()
-            }
+            };
+        let preferred = if prefer_wgpu {
+            eframe::Renderer::Wgpu
+        } else {
+            eframe::Renderer::Glow
         };
-        let preferred = if prefer_wgpu { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
         let first = eframe::run_native(
             "KuaiTie",
             make_options(preferred, app_icon.clone()),

@@ -35,9 +35,9 @@ mod imp {
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
         TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, MF_SEPARATOR, MF_STRING,
-        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_POPUP,
     };
 
     const TRAY_WINDOW_CLASS: &str = "KuaiTieTrayHost";
@@ -76,15 +76,7 @@ mod imp {
         // the tray uses the same icon as the window without a second build
         // dependency or a generated .ico file.
         unsafe {
-            CreateIconFromResourceEx(
-                png.as_ptr(),
-                png.len() as u32,
-                1,
-                0x0003_0000,
-                32,
-                32,
-                0,
-            )
+            CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, 32, 32, 0)
         }
     }
 
@@ -98,8 +90,8 @@ mod imp {
     }
 
     fn send_event(state: &TrayProcState, event: TrayEvent) {
-        state.ctx.request_repaint();
         let _ = state.events.send(event);
+        state.ctx.request_repaint();
     }
 
     unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a TrayProcState> {
@@ -169,9 +161,7 @@ mod imp {
                 let event = (lparam as u32) & 0xFFFF;
                 if event == WM_CONTEXTMENU || event == WM_RBUTTONUP {
                     show_menu(hwnd, state);
-                } else if event == WM_LBUTTONUP
-                    || event == WM_LBUTTONDBLCLK
-                    || event == NIN_SELECT
+                } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK || event == NIN_SELECT
                 {
                     send_event(state, TrayEvent::ShowMain);
                 }

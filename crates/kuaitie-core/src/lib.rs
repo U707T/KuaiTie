@@ -45,7 +45,9 @@ const WIPE_TABLES: [&str; 9] = [
     "fts_items",
 ];
 
-pub fn now_ms_public() -> i64 { now_ms() }
+pub fn now_ms_public() -> i64 {
+    now_ms()
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -1034,7 +1036,9 @@ fn register_search_functions(conn: &Connection) -> Result<()> {
             if needle.is_ascii() && hay.is_ascii() {
                 // Both sides ASCII: byte-wise folding is exact and avoids two
                 // Unicode-lowercase allocations for the common Latin case.
-                Ok(hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()))
+                Ok(hay
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase()))
             } else {
                 // Full Unicode lowercasing matches the original JS `/i`
                 // RegExp: `İ` folds to `i` + combining dot, `Ä` to `ä`.
@@ -1475,7 +1479,10 @@ impl Engine {
         // Chunked at 500 ids keeps the SQL under SQLite's variable limit even
         // when a caller asks for every id.
         for chunk in ids.chunks(500) {
-            let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
             let sql = format!("SELECT id,content FROM items WHERE id IN ({placeholders})");
             let mut stmt = self.conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -1509,7 +1516,9 @@ impl Engine {
         if tag == "empty" {
             sql.push_str(" AND NOT EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id)");
         } else if !tag.is_empty() {
-            sql.push_str(" AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)");
+            sql.push_str(
+                " AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)",
+            );
             params.push(tag.to_string().into());
         }
         sql.push_str(&clause);
@@ -1671,7 +1680,9 @@ impl Engine {
         if tag == "empty" {
             sql.push_str(" AND NOT EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id)");
         } else if !tag.is_empty() {
-            sql.push_str(" AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)");
+            sql.push_str(
+                " AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)",
+            );
             params.push(tag.to_string().into());
         }
         sql.push_str(&clause);
@@ -2575,8 +2586,13 @@ mod tests {
             assert_eq!(brief.last_used_ms, full.last_used_ms);
         }
         // The projection has no body field at all; bodies are fetched by id.
-        let bodies = e.bodies(&[a.id.clone(), c.id.clone(), "missing".into()]).unwrap();
-        assert_eq!(bodies.get(&a.id).map(String::as_str), Some("alpha body one"));
+        let bodies = e
+            .bodies(&[a.id.clone(), c.id.clone(), "missing".into()])
+            .unwrap();
+        assert_eq!(
+            bodies.get(&a.id).map(String::as_str),
+            Some("alpha body one")
+        );
         assert_eq!(bodies.get(&c.id).map(String::as_str), Some("gamma"));
         assert_eq!(bodies.len(), 2);
         assert!(e.bodies(&[]).unwrap().is_empty());
@@ -2591,9 +2607,17 @@ mod tests {
             ("gamma", other.code.as_str()),
             ("nomatch", ""),
         ] {
-            let by_query: Vec<String> = e.query(q, tag, 100).unwrap().into_iter().map(|i| i.id).collect();
+            let by_query: Vec<String> = e
+                .query(q, tag, 100)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
             let by_ids = e.search_ids(q, tag, 100).unwrap();
-            assert_eq!(by_query, by_ids, "query/search_ids diverged for q={q:?} tag={tag:?}");
+            assert_eq!(
+                by_query, by_ids,
+                "query/search_ids diverged for q={q:?} tag={tag:?}"
+            );
         }
         // Limit and tag counts are applied in SQL, not by truncating the wrong order.
         let all_ids = e.search_ids("", "", 100).unwrap();

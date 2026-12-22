@@ -478,9 +478,7 @@ pub fn note_card(
             let key = format!("{}:{}:{}", item.id, item.rev, inner_width as u32);
             code_cache
                 .entry(key)
-                .or_insert_with(|| {
-                    ui.fonts(|f| f.layout(preview, mono(14.0), p.text, inner_width))
-                })
+                .or_insert_with(|| ui.fonts(|f| f.layout(preview, mono(14.0), p.text, inner_width)))
                 .clone()
         };
         body_h = galley.size().y.clamp(24.0, 200.0);
@@ -488,8 +486,7 @@ pub fn note_card(
     }
     let height = (body_h + 20.0 + remark_h).max(40.0);
     let desired = Vec2::new(avail, height);
-    let (rect, card_response) =
-        ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let (rect, card_response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), p.card);
 
@@ -524,7 +521,13 @@ pub fn note_card(
                     response.open_image = true;
                 }
                 painter.rect_filled(btn, CornerRadius::same(13), p.card.gamma_multiply(0.92));
-                painter.text(btn.center(), Align2::CENTER_CENTER, "↗", font(17.0), p.muted);
+                painter.text(
+                    btn.center(),
+                    Align2::CENTER_CENTER,
+                    "↗",
+                    font(17.0),
+                    p.muted,
+                );
             }
         } else {
             painter.text(
@@ -590,7 +593,13 @@ pub fn note_card(
             Stroke::new(1.0_f32, AMBER),
             egui::StrokeKind::Inside,
         );
-        painter.text(badge.center(), Align2::CENTER_CENTER, "置顶", font(11.0), AMBER);
+        painter.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "置顶",
+            font(11.0),
+            AMBER,
+        );
     }
     response.clicked |= card_response.clicked();
     response.double_clicked |= card_response.double_clicked();
@@ -875,14 +884,8 @@ pub fn brand_icon(painter: &egui::Painter, rect: Rect, ribbon: bool) {
         &[(29.5, 4.5), (36.0, 13.5), (36.0, 38.5), (29.0, 31.0)],
         Color32::from_rgb(252, 207, 151),
     );
-    poly(
-        &[(5.0, 12.0), (41.4, 22.5), (13.2, 22.5)],
-        Color32::WHITE,
-    );
-    poly(
-        &[(13.2, 22.5), (41.4, 22.5), (5.0, 36.0)],
-        Color32::WHITE,
-    );
+    poly(&[(5.0, 12.0), (41.4, 22.5), (13.2, 22.5)], Color32::WHITE);
+    poly(&[(13.2, 22.5), (41.4, 22.5), (5.0, 36.0)], Color32::WHITE);
     if ribbon {
         let green = Color32::from_rgb(2, 149, 68);
         poly(
@@ -923,7 +926,11 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), track);
-    let knob_x = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+    let knob_x = if *on {
+        rect.right() - 11.0
+    } else {
+        rect.left() + 11.0
+    };
     painter.circle_filled(
         egui::pos2(knob_x, rect.center().y),
         8.0,

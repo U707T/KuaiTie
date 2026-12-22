@@ -157,7 +157,8 @@ mod win_hotkey {
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_HOTKEY,
+        DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
+        PM_NOREMOVE, WM_HOTKEY,
     };
 
     /// Thread message used to wake the hotkey loop when the UI submits a new
@@ -201,8 +202,7 @@ mod win_hotkey {
         if slot >= current.len() {
             return Err("热键槽位无效".into());
         }
-        let chord =
-            hotkeys::parse(label).ok_or_else(|| "热键格式无效".to_string())?;
+        let chord = hotkeys::parse(label).ok_or_else(|| "热键格式无效".to_string())?;
         if !chord.ctrl && !chord.alt && !chord.shift {
             return Err("热键需要 Ctrl、Alt 或 Shift 修饰键".into());
         }
@@ -224,20 +224,13 @@ mod win_hotkey {
             }
             current[slot] = None;
         }
-        let registered = unsafe {
-            RegisterHotKey(std::ptr::null_mut(), id, modifiers(chord), vk)
-        };
+        let registered = unsafe { RegisterHotKey(std::ptr::null_mut(), id, modifiers(chord), vk) };
         if registered == 0 {
             let error = std::io::Error::last_os_error();
             let restored = if let Some((old, old_vk)) = previous {
-                let ok = unsafe {
-                    RegisterHotKey(
-                        std::ptr::null_mut(),
-                        id,
-                        modifiers(old),
-                        old_vk,
-                    )
-                } != 0;
+                let ok =
+                    unsafe { RegisterHotKey(std::ptr::null_mut(), id, modifiers(old), old_vk) }
+                        != 0;
                 if ok {
                     current[slot] = Some((old, old_vk));
                 }
@@ -267,6 +260,14 @@ mod win_hotkey {
         ready: Sender<u32>,
     ) {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        // A thread has no message queue until it calls a message function.
+        // Create it BEFORE publishing the thread id; otherwise the first
+        // `PostThreadMessageW(WAKE)` from the UI thread is lost and the first
+        // RegisterHotKey request waits forever.
+        let mut probe: MSG = unsafe { std::mem::zeroed() };
+        unsafe {
+            PeekMessageW(&mut probe, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        }
         let _ = ready.send(unsafe { GetCurrentThreadId() });
         let mut current: [Option<(Chord, u32)>; 2] = [None, None];
         loop {
@@ -284,8 +285,8 @@ mod win_hotkey {
                 if let Some(action) = action {
                     // Wake egui first, then enqueue: the UI loop cannot miss the
                     // event even when its window is hidden and unminimized.
-                    ctx.request_repaint();
                     let _ = events.send(action);
+                    ctx.request_repaint();
                 }
                 continue;
             }
