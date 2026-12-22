@@ -261,7 +261,7 @@ mod win_hotkey {
     }
 
     fn run(
-        ctx: egui::Context,
+        ctx: eframe::egui::Context,
         events: Sender<HotkeyAction>,
         rx: mpsc::Receiver<Request>,
         ready: Sender<u32>,
@@ -327,7 +327,7 @@ mod win_hotkey {
     }
 
     impl Hotkey {
-        pub fn new(ctx: egui::Context, events: Sender<HotkeyAction>) -> Self {
+        pub fn new(ctx: eframe::egui::Context, events: Sender<HotkeyAction>) -> Self {
             let (tx, rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::channel();
             let join = thread::Builder::new()
@@ -390,7 +390,7 @@ pub struct Hotkey;
 #[cfg(all(feature = "desktop", not(windows)))]
 impl Hotkey {
     pub fn new(
-        _ctx: egui::Context,
+        _ctx: eframe::egui::Context,
         _events: std::sync::mpsc::Sender<HotkeyAction>,
     ) -> Self {
         Self

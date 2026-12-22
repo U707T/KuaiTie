@@ -3047,14 +3047,14 @@ impl KuaiTie {
             self.hotkey_saved = [true, true];
             self.save_settings();
             self.hotkey_message = Some("已恢复默认快捷键".into());
-            self.toast(ToastKind::Success, "已恢复默认快捷键".into());
+            self.toast(ToastKind::Success, "已恢复默认快捷键");
         } else {
             if ok_search && old_search != crate::hotkeys::DEFAULT_SEARCH_HOTKEY {
                 let _ = self.hotkey.register(0, &old_search);
             }
             self.hotkey_message =
                 Some("默认快捷键被其他程序占用，未恢复；原有设置保持不变".into());
-            self.toast(ToastKind::Warning, "无法恢复默认快捷键，原设置保留".into());
+            self.toast(ToastKind::Warning, "无法恢复默认快捷键，原设置保留");
         }
     }
     fn hotkey_setting_row(&mut self, ui: &mut Ui, slot: usize, title: &str, desc: &str) {
@@ -3986,7 +3986,7 @@ impl KuaiTie {
                     } else {
                         Color32::from_rgb(50, 50, 52)
                     })
-                    .stroke(Stroke::new(1.0, color))
+                    .stroke(Stroke::new(1.0_f32, color))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {

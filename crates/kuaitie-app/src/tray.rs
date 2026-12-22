@@ -71,7 +71,7 @@ mod imp {
     }
 
     fn icon_handle() -> *mut std::ffi::c_void {
-        let png: &[u8] = include_bytes!("../../assets/kuaitie.png");
+        let png: &[u8] = include_bytes!("../../../assets/kuaitie.png");
         // Since Windows Vista user32 accepts PNG-compressed icon resources, so
         // the tray uses the same icon as the window without a second build
         // dependency or a generated .ico file.

@@ -866,7 +866,7 @@ pub fn brand_icon(painter: &egui::Painter, rect: Rect, ribbon: bool) {
     );
     let s = rect.width() / 45.0;
     let pt = |x: f32, y: f32| egui::pos2(rect.left() + x * s, rect.top() + y * s);
-    let mut poly = |points: &[(f32, f32)], color: Color32| {
+    let poly = |points: &[(f32, f32)], color: Color32| {
         let shape = points.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>();
         painter.add(egui::Shape::convex_polygon(shape, color, Stroke::NONE));
     };
