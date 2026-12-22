@@ -1410,6 +1410,9 @@ impl KuaiTie {
     /// window is already focused, show/focus it; if hidden, restore it first.
     fn on_add_hotkey(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
+            if !self.window_visible {
+                self.show_main_window(ctx);
+            }
             return;
         }
         if self.surface == Surface::Quick {
@@ -1425,6 +1428,9 @@ impl KuaiTie {
     /// the previous application when hidden.
     fn on_search_hotkey(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
+            if !self.window_visible {
+                self.show_main_window(ctx);
+            }
             return;
         }
         match crate::hotkeys::search_press_action(
