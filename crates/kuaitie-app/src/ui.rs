@@ -1426,14 +1426,11 @@ impl KuaiTie {
         if self.dialog.is_some() {
             return;
         }
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         match crate::hotkeys::search_press_action(
             self.window_visible,
-            focused,
             self.surface == Surface::Quick,
         ) {
             crate::hotkeys::SearchPress::HideQuick => self.hide_window(ctx),
-            crate::hotkeys::SearchPress::RefocusQuick => self.show_quick_window(ctx),
             crate::hotkeys::SearchPress::ShowQuick => self.enter_quick(ctx),
         }
     }
@@ -1822,14 +1819,18 @@ impl KuaiTie {
                     });
             });
         let rect = area.response.rect;
+        let menu_button = egui::Rect::from_center_size(
+            egui::pos2(screen.right() - 236.0, screen.top() + 36.0),
+            Vec2::splat(34.0),
+        );
         if let Some(pos) = ctx.input(|i| {
-            if i.pointer.any_click() {
+            if i.pointer.primary_pressed() {
                 i.pointer.interact_pos()
             } else {
                 None
             }
         }) {
-            if !rect.contains(pos) {
+            if !rect.contains(pos) && !menu_button.contains(pos) {
                 self.main_menu_open = false;
                 if action.is_none() {
                     return;
@@ -2726,6 +2727,12 @@ impl KuaiTie {
             let Some(form) = self.form.as_mut() else {
                 return;
             };
+            let max_height = (ctx.screen_rect().height() - 250.0).max(120.0);
+            ScrollArea::vertical()
+                .id_salt("kuaite-note-fields-scroll")
+                .max_height(max_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             ui.label(RichText::new("标签").size(12.5).color(p.muted));
             ui.horizontal_wrapped(|ui| {
                 for code in &form.selected_tags {
@@ -2924,6 +2931,7 @@ impl KuaiTie {
                 )
                 .changed()
             {}
+                });
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_save = !form.content.is_empty() || form.image.is_some();
@@ -3569,15 +3577,16 @@ impl KuaiTie {
             return;
         };
         let p = view::palette(self.dark);
-        if ctx.input(|i| i.key_pressed(Key::Escape))
-            && kind != Dialog::Note
-            && kind != Dialog::Import
-        {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && kind != Dialog::Import {
             if kind == Dialog::Settings && self.hotkey_capture.is_some() {
                 // The settings sheet consumes Escape to cancel recording.
             } else {
                 self.hotkey_capture = None;
                 self.dialog = None;
+                if kind == Dialog::Note {
+                    self.form = None;
+                    ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
+                }
                 return;
             }
         }
@@ -4565,7 +4574,11 @@ impl eframe::App for KuaiTie {
             if self.quick_center_pending {
                 let monitor = ctx.input(|i| i.viewport().monitor_size);
                 if let Some(m) = monitor {
-                    let height = if self.quick_expanded { 620.0_f32 } else { 324.0 };
+                    let height = if self.quick_expanded {
+                        620.0_f32
+                    } else {
+                        324.0
+                    };
                     #[cfg(windows)]
                     {
                         let hwnd = crate::platform::window::main();
@@ -4583,7 +4596,9 @@ impl eframe::App for KuaiTie {
                     {
                         let x = ((m.x - 997.0) * 0.5).max(0.0);
                         let y = ((m.y - height) * 0.16).max(0.0);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            x, y,
+                        )));
                     }
                     let _ = m;
                     self.quick_center_pending = false;
@@ -4605,6 +4620,7 @@ impl eframe::App for KuaiTie {
         self.load_bodies();
         self.load_textures(ctx);
         self.keyboard(ctx);
+        borderless_resize(self, ctx);
 
         egui::TopBottomPanel::top("kuaite-titlebar")
             .exact_height(80.0)
@@ -4684,7 +4700,7 @@ impl eframe::App for KuaiTie {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
                 left: 3,
-                        right: 33,
+                right: 33,
                 top: 2,
                 bottom: 8,
             }))
@@ -4710,5 +4726,52 @@ impl eframe::App for KuaiTie {
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
+    }
+}
+
+/// Borderless windows have no OS non-client resize border. Keep a narrow hit
+/// target on the outer edge and delegate the actual resize to egui.
+fn borderless_resize(app: &KuaiTie, ctx: &egui::Context) {
+    if app.surface != Surface::Main || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let edge = 7.0;
+    let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    let west = pos.x <= screen.left() + edge;
+    let east = pos.x >= screen.right() - edge;
+    let north = pos.y <= screen.top() + edge;
+    let south = pos.y >= screen.bottom() - edge;
+    let direction = match (north, south, west, east) {
+        (true, _, true, _) => Some(egui::viewport::ResizeDirection::NorthWest),
+        (true, _, _, true) => Some(egui::viewport::ResizeDirection::NorthEast),
+        (_, true, true, _) => Some(egui::viewport::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(egui::viewport::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(egui::viewport::ResizeDirection::North),
+        (_, true, _, _) => Some(egui::viewport::ResizeDirection::South),
+        (_, _, true, _) => Some(egui::viewport::ResizeDirection::West),
+        (_, _, _, true) => Some(egui::viewport::ResizeDirection::East),
+        _ => None,
+    };
+    let Some(direction) = direction else { return };
+    let cursor = match direction {
+        egui::viewport::ResizeDirection::North | egui::viewport::ResizeDirection::South => {
+            egui::CursorIcon::ResizeVertical
+        }
+        egui::viewport::ResizeDirection::East | egui::viewport::ResizeDirection::West => {
+            egui::CursorIcon::ResizeHorizontal
+        }
+        egui::viewport::ResizeDirection::NorthWest | egui::viewport::ResizeDirection::SouthEast => {
+            egui::CursorIcon::ResizeNwSe
+        }
+        egui::viewport::ResizeDirection::NorthEast | egui::viewport::ResizeDirection::SouthWest => {
+            egui::CursorIcon::ResizeNeSw
+        }
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
     }
 }

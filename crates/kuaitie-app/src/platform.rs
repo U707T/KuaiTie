@@ -186,14 +186,18 @@ pub mod window {
     /// explicitly). `topmost` requests the floating overlay level.
     pub fn show(hwnd: isize, topmost: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+            SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
         };
         unsafe {
             ShowWindow(hwnd as _, SW_SHOW);
             SetWindowPos(
                 hwnd as _,
-                if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
                 0,
                 0,
                 0,
@@ -205,8 +209,8 @@ pub mod window {
 
     pub fn hide(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+            SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SW_HIDE,
         };
         unsafe {
             SetWindowPos(
@@ -244,8 +248,8 @@ pub mod window {
     /// Per-monitor centred position and size for the floating search overlay.
     pub fn place(hwnd: isize, width: f32, height: f32, top_fraction: f32, ppp: f32) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            GetSystemMetrics, SetWindowPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
         };
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -267,7 +271,6 @@ pub mod window {
             );
         }
     }
-
 }
 
 #[cfg(feature = "desktop")]
