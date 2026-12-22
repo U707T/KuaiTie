@@ -2735,6 +2735,7 @@ impl KuaiTie {
         let mut save = false;
         let mut cancel = false;
         let mut remove_tag: Option<String> = None;
+        let mut create_tag: Option<String> = None;
         let form_key = self.form_key;
         {
             let Some(form) = self.form.as_mut() else {
@@ -2795,12 +2796,13 @@ impl KuaiTie {
                         .iter()
                         .any(|c| names.get(c).map(String::as_str).unwrap_or(c.as_str()) == new)
                 {
-                    let code = options
-                        .iter()
-                        .find(|t| t.name == new)
-                        .map(|t| t.code.clone())
-                        .unwrap_or_else(|| kuaitie_core::legacy_tag_code(&new));
-                    form.selected_tags.push(code);
+                    if let Some(tag) = options.iter().find(|t| t.name == new) {
+                        form.selected_tags.push(tag.code.clone());
+                    } else {
+                        // Never stage a derived code without first creating the
+                        // corresponding tag row; save_form validates tag FKs.
+                        create_tag = Some(new);
+                    }
                     form.tag_query.clear();
                     tag_resp.request_focus();
                 }
@@ -2995,6 +2997,19 @@ impl KuaiTie {
                 form.image = None;
                 form.original_image = false;
                 form.focus_pending = true;
+            }
+        }
+        if let Some(name) = create_tag {
+            let created = self.engine.as_ref().map(|e| e.add_tag(&name));
+            match created {
+                Some(Ok(tag)) => {
+                    if let Some(form) = self.form.as_mut() {
+                        form.selected_tags.push(tag.code.clone());
+                    }
+                    self.refresh();
+                }
+                Some(Err(err)) => self.error("创建标签失败", err),
+                None => self.toast(ToastKind::Error, "本地资料库不可用，无法创建标签"),
             }
         }
         if pick_file {
@@ -4617,8 +4632,11 @@ impl eframe::App for KuaiTie {
         // A native hidden window may still receive a queued egui redraw (for
         // example one requested just before SW_HIDE). Process wake commands and
         // deferred capture above, but do not rebuild or paint the whole library
-        // until a hotkey or tray command makes it visible again.
+        // until a hotkey or tray command makes it visible again. Some Windows
+        // graphics backends keep producing redraws for a hidden viewport; cap
+        // that path to one cheap wake-up per second instead of letting it spin.
         if !self.window_visible {
+            ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
         let p = view::palette(self.dark);
