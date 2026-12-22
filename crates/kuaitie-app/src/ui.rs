@@ -473,13 +473,8 @@ impl KuaiTie {
         if let Some(error) = app.tray_error.clone() {
             app.toast(ToastKind::Warning, format!("后台托盘不可用：{error}"));
         }
-        // Hotkeys and tray commands wake egui directly. This low-rate fallback
-        // only keeps expiring toasts and deferred screenshot/paste work alive.
-        let wake = ctx.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
-            wake.request_repaint();
-        });
+        // Idle frames are event-driven: tray/hotkey threads request repaint,
+        // while toasts and screenshot work schedule their own one-shot wakeups.
         app.refresh();
         Ok(app)
     }
@@ -792,7 +787,10 @@ impl KuaiTie {
                 .ok()
                 .and_then(|bytes| image::load_from_memory(&bytes).ok());
             if let Some(img) = loaded {
-                let rgba = img.to_rgba8();
+                // Cards never display native-resolution images. Keeping a
+                // bounded preview texture avoids pinning tens of megabytes of
+                // GPU memory for a single 40MP attachment.
+                let rgba = img.thumbnail(720, 480).to_rgba8();
                 let (w, h) = rgba.dimensions();
                 if w > 0 && h > 0 && w <= 8192 && h <= 8192 {
                     let tex = ctx.load_texture(
@@ -903,11 +901,14 @@ impl KuaiTie {
         }
     }
     fn open_new(&mut self) {
+        self.open_new_with_content(String::new());
+    }
+    fn open_new_with_content(&mut self, content: String) {
         self.dialog = Some(Dialog::Note);
         self.form_key += 1;
         self.form = Some(NoteForm {
             id: None,
-            content: String::new(),
+            content,
             remark: String::new(),
             selected_tags: if self.mode == Mode::Tag && !self.tag_code.is_empty() {
                 vec![self.tag_code.clone()]
@@ -1392,7 +1393,6 @@ impl KuaiTie {
     }
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.allow_quit = true;
-        self.save_settings();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     fn open_settings_dialog(&mut self, ctx: &egui::Context) {
@@ -1416,7 +1416,8 @@ impl KuaiTie {
             self.leave_quick(ctx);
         }
         self.show_main_window(ctx);
-        self.open_new();
+        let content = crate::platform::read_clipboard_text().unwrap_or_default();
+        self.open_new_with_content(content);
         ctx.request_repaint();
     }
     /// Global "search" shortcut: toggle the floating tag-search overlay. It is
@@ -1431,7 +1432,15 @@ impl KuaiTie {
             self.surface == Surface::Quick,
         ) {
             crate::hotkeys::SearchPress::HideQuick => self.hide_window(ctx),
-            crate::hotkeys::SearchPress::ShowQuick => self.enter_quick(ctx),
+            crate::hotkeys::SearchPress::ShowQuick => {
+                let query = crate::platform::read_clipboard_text()
+                    .unwrap_or_default()
+                    .replace(['\r', '\n'], " ");
+                self.enter_quick(ctx);
+                self.quick_query = query;
+                self.quick_dirty = true;
+                ctx.request_repaint();
+            }
         }
     }
     fn apply_quick_size(&mut self, ctx: &egui::Context) {
@@ -1439,9 +1448,9 @@ impl KuaiTie {
             .input(|i| i.viewport().monitor_size.map(|m| m.y))
             .unwrap_or(900.0);
         let height = if self.quick_expanded {
-            620.0_f32.min((monitor_h - 80.0).max(324.0))
+            620.0_f32.min((monitor_h - 80.0).max(335.0))
         } else {
-            324.0
+            335.0
         };
         // Lower the minimum before shrinking, then pin it to the new height.
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(997.0, 200.0)));
@@ -2727,44 +2736,52 @@ impl KuaiTie {
             let Some(form) = self.form.as_mut() else {
                 return;
             };
-            let max_height = (ctx.screen_rect().height() - 250.0).max(120.0);
-            ScrollArea::vertical()
-                .id_salt("kuaite-note-fields-scroll")
-                .max_height(max_height)
-                .auto_shrink([false, false])
+            let tag_resp = Frame::new()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 20))
                 .show(ui, |ui| {
-            ui.label(RichText::new("标签").size(12.5).color(p.muted));
-            ui.horizontal_wrapped(|ui| {
-                for code in &form.selected_tags {
-                    let b = view::chip(
-                        ui,
-                        &format!(
-                            "{}  ×",
-                            names.get(code).map(String::as_str).unwrap_or(code.as_str())
-                        ),
-                        p.accent,
-                    )
-                    .on_hover_text("点击移除标签");
-                    if b.clicked() {
-                        remove_tag = Some(code.clone());
-                    }
-                }
-            });
+                    ui.horizontal_wrapped(|ui| {
+                        for code in &form.selected_tags {
+                            let b = view::chip(
+                                ui,
+                                &format!(
+                                    "{}  ×",
+                                    names
+                                        .get(code)
+                                        .map(String::as_str)
+                                        .unwrap_or(code.as_str())
+                                ),
+                                p.muted,
+                            )
+                            .on_hover_text("点击移除标签");
+                            if b.clicked() {
+                                remove_tag = Some(code.clone());
+                            }
+                        }
+                        ui.add(
+                            TextEdit::singleline(&mut form.tag_query)
+                                .id_salt(("edit-tags", form_key))
+                                .frame(false)
+                                .font(view::font(15.0))
+                                .hint_text("标签（可直接在 uTools 中搜索使用）")
+                                .desired_width(ui.available_width().max(180.0)),
+                        )
+                    });
+                })
+                .inner
+                .inner;
             let filter = form.tag_query.to_lowercase();
             let candidates: Vec<&Tag> = options
                 .iter()
                 .filter(|t| {
                     !form.selected_tags.contains(&t.code)
-                        && (filter.is_empty() || t.name.to_lowercase().contains(&filter))
+                        && !filter.is_empty()
+                        && t.name.to_lowercase().contains(&filter)
                 })
                 .take(8)
                 .collect();
-            let tag_resp = ui.add(
-                TextEdit::singleline(&mut form.tag_query)
-                    .id_salt(("edit-tags", form_key))
-                    .hint_text("筛选或输入新标签，Enter 添加")
-                    .margin(Margin::symmetric(9, 6)),
-            );
             if tag_resp.changed() {}
             if tag_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let new = form.tag_query.trim().to_string();
@@ -2784,7 +2801,7 @@ impl KuaiTie {
                     tag_resp.request_focus();
                 }
             }
-            if !candidates.is_empty() {
+            if !filter.is_empty() && !candidates.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     for t in candidates {
                         if view::chip(ui, &t.name, p.muted).clicked() {
@@ -2794,7 +2811,7 @@ impl KuaiTie {
                     }
                 });
             }
-            ui.add_space(8.0);
+            ui.add_space(26.0);
             let content_id = egui::Id::new(("kuaite-edit-content", form_key));
             if let Some(image) = &form.image {
                 ui.label(
@@ -2826,10 +2843,17 @@ impl KuaiTie {
                     remove_image = true;
                 }
             } else {
-                let h = (ctx.screen_rect().height() - 300.0).clamp(150.0, 330.0);
+                let h = (ctx.screen_rect().height() - 477.0).clamp(190.0, 300.0);
+                Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.5_f32, p.accent))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
                 let out = TextEdit::multiline(&mut form.content)
                     .id(content_id)
                     .hint_text("内容")
+                    .frame(false)
                     .lock_focus(true)
                     .desired_width(f32::INFINITY)
                     .desired_rows(8)
@@ -2882,57 +2906,63 @@ impl KuaiTie {
                     if ui.button("屏幕截图").clicked() {
                         capture = true;
                     }
-                    ui.label(RichText::new("代码语言").size(12.0).color(p.muted));
-                    let lang_title = LANGS
-                        .iter()
-                        .find(|(k, _)| *k == form.code_lang)
-                        .map_or("无 / 纯文本", |(_, v)| *v);
-                    let selected = ui
-                        .add(egui::Button::new(format!("{} ▾", lang_title)))
-                        .on_hover_text("选择编程语言后以等宽字体和只读着色预览");
-                    if selected.clicked() {
-                        form.lang_menu = !form.lang_menu;
-                    }
-                    if form.lang_menu {
-                        egui::Window::new("代码语言选择")
-                            .collapsible(false)
-                            .resizable(false)
-                            .max_height(340.0)
-                            .show(ctx, |ui| {
-                                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                    if ui
-                                        .selectable_label(form.code_lang.is_empty(), "无 / 纯文本")
-                                        .clicked()
-                                    {
-                                        form.code_lang.clear();
-                                        form.lang_menu = false;
-                                    }
-                                    for (key, name) in languages {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lang_title = LANGS
+                            .iter()
+                            .find(|(k, _)| *k == form.code_lang)
+                            .map_or("内容若为代码 — 选择编程语言", |(_, v)| *v);
+                        let selected = ui
+                            .add(egui::Button::new(format!("{} ▾", lang_title)))
+                            .on_hover_text("选择编程语言后以等宽字体和只读着色预览");
+                        if selected.clicked() {
+                            form.lang_menu = !form.lang_menu;
+                        }
+                        if form.lang_menu {
+                            egui::Window::new("代码语言选择")
+                                .collapsible(false)
+                                .resizable(false)
+                                .max_height(340.0)
+                                .show(ctx, |ui| {
+                                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                         if ui
-                                            .selectable_label(form.code_lang == *key, *name)
+                                            .selectable_label(
+                                                form.code_lang.is_empty(),
+                                                "无 / 纯文本",
+                                            )
                                             .clicked()
                                         {
-                                            form.code_lang = key.to_string();
+                                            form.code_lang.clear();
                                             form.lang_menu = false;
                                         }
-                                    }
+                                        for (key, name) in languages {
+                                            if ui
+                                                .selectable_label(form.code_lang == *key, *name)
+                                                .clicked()
+                                            {
+                                                form.code_lang = key.to_string();
+                                                form.lang_menu = false;
+                                            }
+                                        }
+                                    });
                                 });
-                            });
-                    }
+                        }
+                    });
                 });
+                    });
             }
+            ui.add_space(26.0);
             let remark_id = egui::Id::new(("kuaite-edit-remark", form_key));
             if ui
                 .add(
                     TextEdit::singleline(&mut form.remark)
                         .id(remark_id)
                         .hint_text("备注（可选）")
-                        .margin(Margin::symmetric(9, 6)),
+                        .margin(Margin::symmetric(12, 8))
+                        .min_size(Vec2::new(0.0, 58.0)),
                 )
                 .changed()
             {}
-                });
-            ui.add_space(8.0);
+            ui.add_space(26.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_save = !form.content.is_empty() || form.image.is_some();
                 if ui
@@ -2940,13 +2970,17 @@ impl KuaiTie {
                         can_save,
                         egui::Button::new(RichText::new("保存  Ctrl+S").color(p.on_accent))
                             .fill(p.accent)
-                            .corner_radius(CornerRadius::same(7)),
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(150.0, 42.0)),
                     )
                     .clicked()
                 {
                     save = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui
+                    .add(egui::Button::new("取消").min_size(Vec2::new(86.0, 42.0)))
+                    .clicked()
+                {
                     cancel = true;
                 }
             });
@@ -3594,15 +3628,19 @@ impl KuaiTie {
             Dialog::Settings => self.settings_dialog(ctx),
             Dialog::Help => self.help_dialog(ctx),
             Dialog::Note => {
-                let title = if self.form.as_ref().is_some_and(|f| f.id.is_some()) {
-                    "编辑记录"
-                } else {
-                    "新增记录"
-                };
-                let width = (ctx.screen_rect().width() - 70.0).clamp(360.0, 680.0);
-                Self::modal_shell(ctx, "kuaite-note-dialog", title, width, p, |ui| {
-                    self.note_dialog(ctx, ui)
-                });
+                let id = egui::Id::new("kuaite-note-dialog");
+                let width = (ctx.screen_rect().width() - 52.0).max(320.0);
+                egui::Modal::new(id)
+                    .area(egui::Modal::default_area(id).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO))
+                    .frame(
+                        Frame::new()
+                            .fill(p.card)
+                            .inner_margin(Margin::symmetric(26, 22)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.set_width(width);
+                        self.note_dialog(ctx, ui);
+                    });
             }
             Dialog::Batch => {
                 Self::modal_shell(ctx, "kuaite-batch-dialog", "批量编辑", 480.0, p, |ui| {
@@ -3835,7 +3873,7 @@ impl KuaiTie {
             }
         }
     }
-    /// Floating tag search modelled after the supplied 997×324 reference:
+    /// Floating tag search modelled after the supplied 997×335 reference:
     /// large quiet search line, circular avatar, "搜索结果 / 展开 (N)" header
     /// and an eight-column grid of orange bookmark tiles. Collapsed shows two
     /// rows; expanding reveals every matching tag in a virtualised scroller.
@@ -4099,6 +4137,10 @@ impl KuaiTie {
                         ui.label(RichText::new(&toast.text).size(13.0).color(Color32::WHITE));
                     });
             });
+        let remaining = toast.until.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            ctx.request_repaint_after(remaining);
+        }
     }
     fn overlays(&mut self, ctx: &egui::Context) {
         if let Some(toast) = &self.toast {
@@ -4577,7 +4619,7 @@ impl eframe::App for KuaiTie {
                     let height = if self.quick_expanded {
                         620.0_f32
                     } else {
-                        324.0
+                        335.0
                     };
                     #[cfg(windows)]
                     {

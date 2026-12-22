@@ -273,6 +273,12 @@ mod imp {
             Shell_NotifyIconW(NIM_SETVERSION, &versioned);
         }
         let _ = ready.send(Ok(hwnd as isize));
+        // A startup timeout may already have queued Request::Stop before the
+        // owner knows the HWND. Wake this message loop once after publishing
+        // readiness so that queued requests are drained even in that race.
+        unsafe {
+            PostMessageW(hwnd, TRAY_WAKE, 0, 0);
+        }
         loop {
             let mut msg = unsafe { std::mem::zeroed() };
             let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
@@ -338,7 +344,9 @@ mod imp {
                 }
                 Err(_) => {
                     let _ = tx.send(Request::Stop);
-                    let _ = join.join();
+                    // The UI must not hang forever if native startup failed
+                    // before an HWND was published and the worker never wakes.
+                    wait_for_shutdown(join, Duration::from_millis(500));
                     Err(anyhow!("托盘服务未响应"))
                 }
             }
@@ -359,11 +367,23 @@ mod imp {
         fn drop(&mut self) {
             let _ = self.tx.send(Request::Stop);
             unsafe {
-                PostMessageW(self.hwnd as HWND, TRAY_WAKE, 0, 0);
+                let _ = PostMessageW(self.hwnd as HWND, TRAY_WAKE, 0, 0);
             }
             if let Some(join) = self.join.take() {
-                let _ = join.join();
+                wait_for_shutdown(join, Duration::from_millis(500));
             }
+        }
+    }
+
+    fn wait_for_shutdown(join: JoinHandle<()>, timeout: Duration) {
+        let until = std::time::Instant::now() + timeout;
+        while !join.is_finished() && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Dropping an unfinished join handle detaches the tiny host thread;
+        // importantly, UI shutdown cannot wait forever on a failed Win32 wake.
+        if join.is_finished() {
+            let _ = join.join();
         }
     }
 }

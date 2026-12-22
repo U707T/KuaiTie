@@ -59,6 +59,15 @@ pub fn set_clipboard(data: ClipboardData) -> Result<()> {
     ))
 }
 
+/// Read plain text from the system clipboard for hotkey-launched search and
+/// note entry. Non-text clipboard formats are intentionally ignored; contents
+/// are never logged or persisted unless the user saves a note.
+#[cfg(feature = "desktop")]
+pub fn read_clipboard_text() -> Option<String> {
+    let mut clip = arboard::Clipboard::new().ok()?;
+    clip.get_text().ok()
+}
+
 #[cfg(all(feature = "desktop", windows))]
 pub fn paste_foreground() {
     // The caller already waited for the OS to hide KuaiTie's window and to give
@@ -514,11 +523,17 @@ mod win_hotkey {
             let _ = self.tx.send(Request::Stop);
             if self.thread_id != 0 {
                 unsafe {
-                    PostThreadMessageW(self.thread_id, WAKE, 0, 0);
+                    let _ = PostThreadMessageW(self.thread_id, WAKE, 0, 0);
                 }
             }
             if let Some(join) = self.join.take() {
-                let _ = join.join();
+                let until = std::time::Instant::now() + Duration::from_millis(500);
+                while !join.is_finished() && std::time::Instant::now() < until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if join.is_finished() {
+                    let _ = join.join();
+                }
             }
         }
     }
