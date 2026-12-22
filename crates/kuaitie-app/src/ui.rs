@@ -2930,10 +2930,7 @@ impl KuaiTie {
                                 ui,
                                 &format!(
                                     "{}  ×",
-                                    names
-                                        .get(code)
-                                        .map(String::as_str)
-                                        .unwrap_or(code.as_str())
+                                    names.get(code).map(String::as_str).unwrap_or(code.as_str())
                                 ),
                                 p.muted,
                             )
@@ -3045,100 +3042,107 @@ impl KuaiTie {
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                let out = TextEdit::multiline(&mut form.content)
-                    .id(content_id)
-                    .hint_text("内容")
-                    .frame(false)
-                    .lock_focus(true)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(8)
-                    .min_size(Vec2::new(0.0, h))
-                    .margin(Margin::symmetric(12, 10))
-                    .show(ui);
-                if form.focus_pending {
-                    out.response.request_focus();
-                    form.focus_pending = false;
-                }
-                if out.response.changed() {}
-                if out.response.has_focus()
-                    && ctx
-                        .input(|i| i.key_pressed(Key::Tab) && !i.modifiers.ctrl && !i.modifiers.alt)
-                {
-                    if let Some(range) = out.cursor_range {
-                        let chars: Vec<char> = form.content.chars().collect();
-                        let a = range.primary.ccursor.index.min(chars.len());
-                        let b = range.secondary.ccursor.index.min(chars.len());
-                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                        let mut next = String::with_capacity(form.content.len() + 1);
-                        next.extend(&chars[..lo]);
-                        next.push('\t');
-                        next.extend(&chars[hi..]);
-                        form.content = next;
-                        let cursor = egui::text::CCursor::new(lo + 1);
-                        let mut state = out.state.clone();
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text_selection::CCursorRange::one(cursor)));
-                        state.store(ctx, out.response.id);
-                        out.response.request_focus();
-                    }
-                    ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, Key::Tab);
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("图片文件")
-                        .on_hover_text("选择 png、jpg、jpeg")
-                        .clicked()
-                    {
-                        pick_file = true;
-                    }
-                    if ui.button("屏幕截图").clicked() {
-                        capture = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let lang_title = LANGS
-                            .iter()
-                            .find(|(k, _)| *k == form.code_lang)
-                            .map_or("内容若为代码 — 选择编程语言", |(_, v)| *v);
-                        let selected = ui
-                            .add(egui::Button::new(format!("{} ▾", lang_title)))
-                            .on_hover_text("选择编程语言后以等宽字体和只读着色预览");
-                        if selected.clicked() {
-                            form.lang_menu = !form.lang_menu;
+                        let out = TextEdit::multiline(&mut form.content)
+                            .id(content_id)
+                            .hint_text("内容")
+                            .frame(false)
+                            .lock_focus(true)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(8)
+                            .min_size(Vec2::new(0.0, h))
+                            .margin(Margin::symmetric(12, 10))
+                            .show(ui);
+                        if form.focus_pending {
+                            out.response.request_focus();
+                            form.focus_pending = false;
                         }
-                        if form.lang_menu {
-                            egui::Window::new("代码语言选择")
-                                .collapsible(false)
-                                .resizable(false)
-                                .max_height(340.0)
-                                .show(ctx, |ui| {
-                                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                form.code_lang.is_empty(),
-                                                "无 / 纯文本",
-                                            )
-                                            .clicked()
-                                        {
-                                            form.code_lang.clear();
-                                            form.lang_menu = false;
-                                        }
-                                        for (key, name) in languages {
-                                            if ui
-                                                .selectable_label(form.code_lang == *key, *name)
-                                                .clicked()
-                                            {
-                                                form.code_lang = key.to_string();
-                                                form.lang_menu = false;
-                                            }
-                                        }
-                                    });
-                                });
+                        if out.response.changed() {}
+                        if out.response.has_focus()
+                            && ctx.input(|i| {
+                                i.key_pressed(Key::Tab) && !i.modifiers.ctrl && !i.modifiers.alt
+                            })
+                        {
+                            if let Some(range) = out.cursor_range {
+                                let chars: Vec<char> = form.content.chars().collect();
+                                let a = range.primary.ccursor.index.min(chars.len());
+                                let b = range.secondary.ccursor.index.min(chars.len());
+                                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                let mut next = String::with_capacity(form.content.len() + 1);
+                                next.extend(&chars[..lo]);
+                                next.push('\t');
+                                next.extend(&chars[hi..]);
+                                form.content = next;
+                                let cursor = egui::text::CCursor::new(lo + 1);
+                                let mut state = out.state.clone();
+                                state.cursor.set_char_range(Some(
+                                    egui::text_selection::CCursorRange::one(cursor),
+                                ));
+                                state.store(ctx, out.response.id);
+                                out.response.request_focus();
+                            }
+                            ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                            });
                         }
-                    });
-                });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("图片文件")
+                                .on_hover_text("选择 png、jpg、jpeg")
+                                .clicked()
+                            {
+                                pick_file = true;
+                            }
+                            if ui.button("屏幕截图").clicked() {
+                                capture = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let lang_title = LANGS
+                                    .iter()
+                                    .find(|(k, _)| *k == form.code_lang)
+                                    .map_or("内容若为代码 — 选择编程语言", |(_, v)| *v);
+                                let selected = ui
+                                    .add(egui::Button::new(format!("{} ▾", lang_title)))
+                                    .on_hover_text("选择编程语言后以等宽字体和只读着色预览");
+                                if selected.clicked() {
+                                    form.lang_menu = !form.lang_menu;
+                                }
+                                if form.lang_menu {
+                                    egui::Window::new("代码语言选择")
+                                        .collapsible(false)
+                                        .resizable(false)
+                                        .max_height(340.0)
+                                        .show(ctx, |ui| {
+                                            ScrollArea::vertical().max_height(260.0).show(
+                                                ui,
+                                                |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            form.code_lang.is_empty(),
+                                                            "无 / 纯文本",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        form.code_lang.clear();
+                                                        form.lang_menu = false;
+                                                    }
+                                                    for (key, name) in languages {
+                                                        if ui
+                                                            .selectable_label(
+                                                                form.code_lang == *key,
+                                                                *name,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            form.code_lang = key.to_string();
+                                                            form.lang_menu = false;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                }
+                            });
+                        });
                     });
             }
             ui.add_space(26.0);
@@ -5060,20 +5064,19 @@ fn borderless_resize(app: &KuaiTie, ctx: &egui::Context) {
         _ => None,
     };
     let Some(direction) = direction else { return };
-    let cursor = match direction {
-        egui::viewport::ResizeDirection::North | egui::viewport::ResizeDirection::South => {
-            egui::CursorIcon::ResizeVertical
-        }
-        egui::viewport::ResizeDirection::East | egui::viewport::ResizeDirection::West => {
-            egui::CursorIcon::ResizeHorizontal
-        }
-        egui::viewport::ResizeDirection::NorthWest | egui::viewport::ResizeDirection::SouthEast => {
-            egui::CursorIcon::ResizeNwSe
-        }
-        egui::viewport::ResizeDirection::NorthEast | egui::viewport::ResizeDirection::SouthWest => {
-            egui::CursorIcon::ResizeNeSw
-        }
-    };
+    let cursor =
+        match direction {
+            egui::viewport::ResizeDirection::North | egui::viewport::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::viewport::ResizeDirection::East | egui::viewport::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::viewport::ResizeDirection::NorthWest
+            | egui::viewport::ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+            egui::viewport::ResizeDirection::NorthEast
+            | egui::viewport::ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+        };
     ctx.set_cursor_icon(cursor);
     if ctx.input(|i| i.pointer.primary_pressed()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));

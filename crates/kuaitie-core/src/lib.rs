@@ -949,9 +949,10 @@ impl<'a> Tx<'a> {
                 if self.top_level {
                     let _ = self.conn.execute_batch("ROLLBACK");
                 } else {
-                    let _ = self
-                        .conn
-                        .execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name));
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO {}; RELEASE {}",
+                        self.name, self.name
+                    ));
                 }
                 self.done = true;
                 Err(err.into())
@@ -1334,7 +1335,12 @@ impl Engine {
             }
             if !missing.is_empty() {
                 missing.sort();
-                let shown = missing.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+                let shown = missing
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、");
                 bail!(
                     "发现 {} 个附件文件缺失（{}…），可用同一份备份重新导入修复",
                     missing.len(),
@@ -1806,9 +1812,7 @@ impl Engine {
         let mut stmt = self
             .conn
             .prepare("SELECT tag_code,item_ids FROM tag_pins")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = HashMap::new();
         for row in rows {
             let (code, ids) = row?;

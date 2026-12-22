@@ -362,7 +362,8 @@ fn run() -> Result<()> {
                     return Err(err);
                 }
             };
-            e.integrity_check().with_context(|| format!("完整性检查失败 {}", db.display()))?;
+            e.integrity_check()
+                .with_context(|| format!("完整性检查失败 {}", db.display()))?;
             if json_out {
                 print_json(&serde_json::json!({
                     "ok": true,

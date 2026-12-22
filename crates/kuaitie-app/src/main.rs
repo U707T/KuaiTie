@@ -57,8 +57,8 @@ fn main() -> anyhow::Result<()> {
         // can be forced with KUAITE_RENDERER=glow|wgpu.
         let forced = std::env::var("KUAITE_RENDERER").unwrap_or_default();
         let prefer_wgpu = forced.eq_ignore_ascii_case("wgpu");
-        let forced_backend = forced.eq_ignore_ascii_case("wgpu")
-            || forced.eq_ignore_ascii_case("glow");
+        let forced_backend =
+            forced.eq_ignore_ascii_case("wgpu") || forced.eq_ignore_ascii_case("glow");
         let make_options =
             |renderer: eframe::Renderer, icon: eframe::egui::IconData| eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
