@@ -133,6 +133,143 @@ pub fn paste_foreground() {
 #[cfg(all(feature = "desktop", not(windows)))]
 pub fn paste_foreground() {}
 
+/// Native window visibility helpers for the single KuaiTie viewport.
+///
+/// `ViewportCommand::Visible` goes through winit's flag machinery, which has
+/// proven unreliable when the same window is repeatedly hidden and re-shown
+/// from a hidden state on Windows. These small Win32 wrappers are used for the
+/// actual show/hide step; egui still owns the window and the native events
+/// (WM_SHOWWINDOW, WM_SIZE, WM_ACTIVATE) update winit's state in response.
+#[cfg(all(feature = "desktop", windows))]
+pub mod window {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn set_main(hwnd: isize) {
+        MAIN_HWND.store(hwnd, Ordering::SeqCst);
+    }
+
+    pub fn main() -> isize {
+        MAIN_HWND.load(Ordering::SeqCst)
+    }
+
+    pub fn hwnd_of(frame: &eframe::Frame) -> Option<isize> {
+        let handle = frame.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Called from the hotkey/tray threads when they receive a command. A
+    /// window hidden through winit stops receiving redraws, so `ctx.request_repaint()`
+    /// alone cannot wake it. Showing the native window first restarts the paint
+    /// loop; the queued command is then consumed by the next `update`.
+    pub fn reveal_if_hidden(topmost: bool) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let hwnd = main();
+        if hwnd == 0 {
+            return false;
+        }
+        if unsafe { IsWindowVisible(hwnd as _) } == 0 {
+            show(hwnd, topmost);
+            focus(hwnd);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Show the window without activating it (the caller can then focus it
+    /// explicitly). `topmost` requests the floating overlay level.
+    pub fn show(hwnd: isize, topmost: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+        };
+        unsafe {
+            ShowWindow(hwnd as _, SW_SHOW);
+            SetWindowPos(
+                hwnd as _,
+                if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn hide(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        };
+        unsafe {
+            SetWindowPos(
+                hwnd as _,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            ShowWindow(hwnd as _, SW_HIDE);
+        }
+    }
+
+    /// Bring the window to the foreground even when the foreground window
+    /// belongs to another process. Windows allows this because the hotkey was
+    /// just pressed (our thread received the foreground-lock permission).
+    pub fn focus(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow,
+            SW_RESTORE,
+        };
+        unsafe {
+            if IsIconic(hwnd as _) != 0 {
+                ShowWindow(hwnd as _, SW_RESTORE);
+            }
+            if GetForegroundWindow() != hwnd as _ {
+                BringWindowToTop(hwnd as _);
+                SetForegroundWindow(hwnd as _);
+            }
+        }
+    }
+
+    /// Per-monitor centred position and size for the floating search overlay.
+    pub fn place(hwnd: isize, width: f32, height: f32, top_fraction: f32, ppp: f32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let w = (width * ppp).round() as i32;
+            let h = (height * ppp).round() as i32;
+            let x = vx + ((vw - w) as f32 * 0.5).max(0.0) as i32;
+            let y = vy + ((vh - h) as f32 * top_fraction).max(0.0) as i32;
+            SetWindowPos(
+                hwnd as _,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+}
+
 #[cfg(feature = "desktop")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -283,9 +420,12 @@ mod win_hotkey {
                     _ => None,
                 };
                 if let Some(action) = action {
-                    // Wake egui first, then enqueue: the UI loop cannot miss the
-                    // event even when its window is hidden and unminimized.
                     let _ = events.send(action);
+                    // A winit window hidden with ShowWindow(SW_HIDE) stops
+                    // receiving RedrawRequested on Windows. Showing it natively
+                    // before the repaint lets the UI thread process the queued
+                    // action; the UI state machine then sets final size/level.
+                    super::window::reveal_if_hidden(action == HotkeyAction::Search);
                     ctx.request_repaint();
                 }
                 continue;

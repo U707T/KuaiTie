@@ -91,6 +91,9 @@ mod imp {
 
     fn send_event(state: &TrayProcState, event: TrayEvent) {
         let _ = state.events.send(event);
+        // Quit also needs a wake-up: a hidden window receives no redraws. It
+        // is shown briefly so the UI loop can process the queued exit.
+        crate::platform::window::reveal_if_hidden(event == TrayEvent::QuickSearch);
         state.ctx.request_repaint();
     }
 

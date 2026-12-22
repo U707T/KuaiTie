@@ -1452,20 +1452,39 @@ impl KuaiTie {
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
             997.0, height,
         )));
+        #[cfg(windows)]
+        {
+            let hwnd = crate::platform::window::main();
+            let ppp = ctx.pixels_per_point();
+            if hwnd != 0 && self.window_visible {
+                crate::platform::window::place(hwnd, 997.0, height, 0.16, ppp);
+            }
+        }
     }
     fn show_quick_window(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        #[cfg(windows)]
+        {
+            let hwnd = crate::platform::window::main();
+            if hwnd != 0 {
+                crate::platform::window::show(hwnd, true);
+                crate::platform::window::focus(hwnd);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.quick_center_pending = true;
         ctx.request_repaint();
     }
     fn show_main_window(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.window_pinned {
             egui::WindowLevel::AlwaysOnTop
@@ -1473,6 +1492,18 @@ impl KuaiTie {
             egui::WindowLevel::Normal
         }));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        #[cfg(windows)]
+        {
+            let hwnd = crate::platform::window::main();
+            if hwnd != 0 {
+                crate::platform::window::show(hwnd, self.window_pinned);
+                crate::platform::window::focus(hwnd);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
@@ -1480,6 +1511,16 @@ impl KuaiTie {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::Normal,
         ));
+        #[cfg(windows)]
+        {
+            let hwnd = crate::platform::window::main();
+            if hwnd != 0 {
+                crate::platform::window::hide(hwnd);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.request_repaint();
     }
@@ -4464,7 +4505,13 @@ impl eframe::App for KuaiTie {
         let c = view::palette(self.dark).bg;
         c.to_normalized_gamma_f32()
     }
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            if let Some(hwnd) = crate::platform::window::hwnd_of(frame) {
+                crate::platform::window::set_main(hwnd);
+            }
+        }
         // Closing the OS window is intercepted and turned into "hide to tray"
         // unless the user chose Quit or disabled background residence.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -4518,14 +4565,27 @@ impl eframe::App for KuaiTie {
             if self.quick_center_pending {
                 let monitor = ctx.input(|i| i.viewport().monitor_size);
                 if let Some(m) = monitor {
-                    let height = if self.quick_expanded {
-                        620.0_f32
-                    } else {
-                        324.0
-                    };
-                    let x = ((m.x - 997.0) * 0.5).max(0.0);
-                    let y = ((m.y - height) * 0.16).max(0.0);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                    let height = if self.quick_expanded { 620.0_f32 } else { 324.0 };
+                    #[cfg(windows)]
+                    {
+                        let hwnd = crate::platform::window::main();
+                        if hwnd != 0 {
+                            crate::platform::window::place(
+                                hwnd,
+                                997.0,
+                                height,
+                                0.16,
+                                ctx.pixels_per_point(),
+                            );
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let x = ((m.x - 997.0) * 0.5).max(0.0);
+                        let y = ((m.y - height) * 0.16).max(0.0);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                    }
+                    let _ = m;
                     self.quick_center_pending = false;
                 }
             }
