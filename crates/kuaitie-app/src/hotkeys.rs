@@ -1,6 +1,10 @@
 //! Small pure hotkey parser, independent of the Windows registration API.
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
+/// Global shortcut that opens the quick-search palette (original `search`).
+pub const DEFAULT_SEARCH_HOTKEY: &str = "Ctrl+Alt+Space";
+/// Global shortcut that opens the new-note editor (original `record` / add).
+pub const DEFAULT_ADD_HOTKEY: &str = "Ctrl+Alt+N";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
@@ -79,6 +83,10 @@ mod tests {
         assert!(c.ctrl && c.alt && !c.shift);
         assert_eq!(c.key, Key::Space);
         assert_eq!(vk(c), Some(0x20));
+        let add = parse(DEFAULT_ADD_HOTKEY).unwrap();
+        assert!(add.ctrl && add.alt && !add.shift);
+        assert_eq!(vk(add), Some(0x4e));
+        assert_ne!(parse(DEFAULT_SEARCH_HOTKEY), Some(add));
     }
     #[test]
     fn accepts_letters_and_f_keys() {

@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
     Stroke, TextEdit, Ui, Vec2,
 };
-use kuaitie_core::{normalize_capture, Engine, Item, Tag};
+use kuaitie_core::{normalize_capture, Engine, Item, ItemBrief, Tag};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,6 +16,10 @@ const MAIN_SCROLL: &str = "kuaitie-note-list";
 const BATCH_SCROLL: &str = "kuaitie-batch-list";
 const TAG_SCROLL: &str = "kuaitie-tag-list";
 const SEARCH_ID: &str = "kuaite-search";
+const QUICK_SEARCH_ID: &str = "kuaite-quick-search";
+const QUICK_SCROLL: &str = "kuaite-quick-list";
+/// Minimum horizontal space for one compact quick-search row.
+const QUICK_WINDOW_WIDTH: f32 = 640.0;
 /// Decoded images above this pixel count are refused so a malformed backup
 /// cannot allocate gigabytes of RGBA memory.
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
@@ -82,6 +86,17 @@ enum ViewMode {
     Trash,
     Import,
 }
+/// The original uTools plugin had two distinct presentation paths: a compact
+/// list pushed by the host (max six rows, body prefix only) and the full
+/// plugin window. KuaiTie keeps the same split as two windows/modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    /// Full library window: sidebar, actions, paging and dialogs.
+    Main,
+    /// Quick search palette opened by the search hotkey. Only a compact list
+    /// of at most six rows is built; no sidebar or full card is rendered.
+    Quick,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dialog {
     Note,
@@ -123,6 +138,20 @@ struct ImageDraft {
     png: Vec<u8>,
     mime: &'static str,
     tex: std::cell::OnceCell<egui::TextureHandle>,
+}
+/// One visible row of the quick-search palette. `tags` is the original single
+/// badge: "图像" for images, the language display name for code, else none.
+struct QuickRow {
+    id: String,
+    badge: Option<String>,
+    text: String,
+}
+/// Result of the pure quick-list computation: at most six rows plus the total
+/// match count used by the original "共搜索到 N 条记录，查看更多..." footer.
+struct QuickList {
+    rows: Vec<QuickRow>,
+    total: usize,
+    truncated: bool,
 }
 impl ImageDraft {
     fn new(rgba: Vec<u8>, width: usize, height: usize, png: Vec<u8>, mime: &'static str) -> Self {
@@ -210,10 +239,17 @@ pub struct KuaiTie {
     engine: Option<Engine>,
     data_root: PathBuf,
     startup_error: Option<String>,
-    items: Vec<Item>,
+    /// All live notes, metadata only (no body). The list is filtered from this
+    /// projection; bodies live in `bodies` for the visible page only.
+    items: Vec<ItemBrief>,
+    /// On-demand body cache keyed by note id. It holds the current page's
+    /// texts plus the few quick-search prefixes that were loaded; older pages
+    /// are dropped by `load_bodies`.
+    bodies: HashMap<String, String>,
     tags: Vec<(Tag, i64)>,
     pins: HashMap<String, Vec<String>>,
     results: Vec<usize>,
+    untagged: usize,
     mode: Mode,
     tag_code: String,
     query: String,
@@ -238,8 +274,24 @@ pub struct KuaiTie {
     textures: HashMap<String, egui::TextureHandle>,
     code_cache: HashMap<String, std::sync::Arc<egui::Galley>>,
     hotkey: crate::platform::Hotkey,
-    hotkey_input: String,
-    hotkey_saved: bool,
+    hotkey_search_input: String,
+    hotkey_add_input: String,
+    hotkey_saved: [bool; 2],
+    /// Window currently presented: full library or the compact search palette.
+    surface: Surface,
+    /// Text typed into the quick-search palette. Kept separate from the main
+    /// window's filter so closing the palette never changes the main view.
+    quick_query: String,
+    quick_rows: Vec<QuickRow>,
+    quick_total: usize,
+    quick_truncated: bool,
+    quick_selected: usize,
+    quick_focus: bool,
+    quick_dirty: bool,
+    quick_scroll_to_selected: bool,
+    /// Size/level state of the single OS window. One viewport is resized and
+    /// retitled when switching between the compact and full surfaces.
+    window_quick: Option<bool>,
     focus_search: bool,
     scroll_to_selected: bool,
     scroll_reset: bool,
@@ -257,6 +309,7 @@ pub struct KuaiTie {
 struct Settings {
     dark: Option<bool>,
     hotkey: String,
+    hotkey_add: String,
     hide_on_copy: bool,
     auto_paste: bool,
 }
@@ -265,6 +318,7 @@ impl Default for Settings {
         Self {
             dark: None,
             hotkey: crate::hotkeys::DEFAULT_HOTKEY.into(),
+            hotkey_add: crate::hotkeys::DEFAULT_ADD_HOTKEY.into(),
             hide_on_copy: true,
             auto_paste: true,
         }
@@ -320,9 +374,11 @@ impl KuaiTie {
             data_root: root,
             startup_error,
             items: Vec::new(),
+            bodies: HashMap::new(),
             tags: Vec::new(),
             pins: HashMap::new(),
             results: Vec::new(),
+            untagged: 0,
             mode: Mode::All,
             tag_code: String::new(),
             query: String::new(),
@@ -347,8 +403,19 @@ impl KuaiTie {
             textures: HashMap::new(),
             code_cache: HashMap::new(),
             hotkey: crate::platform::Hotkey::new(),
-            hotkey_input: settings.hotkey.clone(),
-            hotkey_saved: true,
+            hotkey_search_input: settings.hotkey.clone(),
+            hotkey_add_input: settings.hotkey_add.clone(),
+            hotkey_saved: [true, true],
+            surface: Surface::Main,
+            quick_query: String::new(),
+            quick_rows: Vec::new(),
+            quick_total: 0,
+            quick_truncated: false,
+            quick_selected: 0,
+            quick_focus: false,
+            quick_dirty: false,
+            quick_scroll_to_selected: false,
+            window_quick: None,
             focus_search: true,
             scroll_to_selected: false,
             scroll_reset: true,
@@ -361,9 +428,13 @@ impl KuaiTie {
             storage_warning: None,
             capture_at: None,
         };
-        if let Err(e) = app.hotkey.register(&app.hotkey_input) {
-            app.hotkey_saved = false;
+        if let Err(e) = app.hotkey.register(0, &app.hotkey_search_input) {
+            app.hotkey_saved[0] = false;
             app.toast(ToastKind::Warning, format!("{e}；仍可使用窗口内快捷键"));
+        }
+        if let Err(e) = app.hotkey.register(1, &app.hotkey_add_input) {
+            app.hotkey_saved[1] = false;
+            app.toast(ToastKind::Warning, format!("{e}；仍可使用 Ctrl+N 新增"));
         }
         // A hidden window gets no OS paint events, but the global hotkey, the
         // deferred screenshot and the deferred paste all need `update` to run.
@@ -390,22 +461,31 @@ impl KuaiTie {
         let Some(e) = self.engine.as_ref() else {
             return;
         };
-        let loaded = (|| -> Result<(Vec<Item>, Vec<(Tag, i64)>, HashMap<String, Vec<String>>)> {
+        let loaded = (|| -> Result<(Vec<ItemBrief>, usize, Vec<(Tag, i64)>, HashMap<String, Vec<String>>)> {
             e.integrity_check()?;
             let tags = e.tags_with_counts()?;
             let mut pins = HashMap::new();
             for (t, _) in &tags {
                 pins.insert(t.code.clone(), e.pin_ids(&t.code)?);
             }
-            let results = e.query("", "", usize::MAX)?;
-            Ok((results, tags, pins))
+            // Metadata only: `briefs` selects no body column at all, so the
+            // 16 MB of note text in a real library is never loaded here.
+            let items = e.briefs()?;
+            let untagged = e.untagged_count()?;
+            Ok((items, untagged, tags, pins))
         })();
         match loaded {
-            Ok((items, tags, pins)) => {
+            Ok((items, untagged, tags, pins)) => {
                 self.items = items;
+                self.untagged = untagged;
                 self.tags = tags;
                 self.pins = pins;
+                self.bodies.clear();
                 self.apply_filter();
+                self.quick_dirty = true;
+                if self.surface == Surface::Quick {
+                    self.refresh_quick();
+                }
             }
             Err(e) => self.error("读取失败", e),
         }
@@ -418,31 +498,36 @@ impl KuaiTie {
         }
     }
     fn apply_filter(&mut self) {
-        // Indices, not clones: a 16k-note library would otherwise copy every
-        // matching string on each keystroke.
-        let mut rows: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| item_matches(i, &self.query, self.mode, &self.tag_code))
-            .map(|(n, _)| n)
-            .collect();
-        if self.mode == Mode::Tag {
-            let pins = self.pins.get(&self.tag_code).cloned().unwrap_or_default();
-            // `Option` orders `None` first, which would push pinned notes to the
-            // bottom; unpinned rows must sort last, pinned ones in pin order.
-            rows.sort_by_key(|n| {
-                pins.iter()
-                    .position(|id| id == &self.items[*n].id)
-                    .unwrap_or(usize::MAX)
-            });
-        }
+        // Filtering and searching happen in SQLite: only matching ids come
+        // back, already in pinned/recency order. No body is read here.
+        let tag = self.active_tag().to_string();
+        let found = self
+            .engine
+            .as_ref()
+            .map(|e| e.search_ids(&self.query, &tag, usize::MAX));
+        let rows: Vec<usize> = match found {
+            Some(Ok(ids)) => {
+                let positions: HashMap<&str, usize> = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, i)| (i.id.as_str(), n))
+                    .collect();
+                ids.iter().filter_map(|id| positions.get(id.as_str()).copied()).collect()
+            }
+            Some(Err(err)) => {
+                self.error("搜索失败", err);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
         self.results = rows;
         if self.selected >= self.results.len() {
             self.selected = 0;
         }
         let max = (self.results.len() + view::PAGE - 1) / view::PAGE;
         self.page = self.page.clamp(1, max.max(1));
+        self.load_bodies();
     }
     /// Same ordering the engine produces: most recently used (falling back to
     /// creation time) first, ties broken by id for stability.
@@ -454,7 +539,112 @@ impl KuaiTie {
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    fn result_at(&self, index: usize) -> Option<&Item> {
+    /// Load bodies for the first `view::QUICK_ROWS` matches, then build the
+    /// rows. The rest of the library is never read: the palette only needs
+    /// these few prefixes plus the total count (which SQL already computed).
+    fn refresh_quick(&mut self) {
+        let q = self.quick_query.trim().to_string();
+        if q.is_empty() {
+            // Original `handleMainPush` returns nothing for an empty query.
+            self.quick_rows.clear();
+            self.quick_total = 0;
+            self.quick_truncated = false;
+            self.quick_dirty = false;
+            return;
+        }
+        let fetched: Result<(Vec<String>, HashMap<String, String>)> = (|| {
+            let e = self.engine.as_ref().ok_or_else(|| anyhow!("本地资料库不可用"))?;
+            let matched = e.search_ids(&q, "", usize::MAX)?;
+            let head: Vec<String> = matched.iter().take(view::QUICK_ROWS).cloned().collect();
+            let text_ids: Vec<String> = head
+                .iter()
+                .filter_map(|id| self.items.iter().find(|b| &b.id == id))
+                .filter(|b| b.kind != "image")
+                .map(|b| b.id.clone())
+                .collect();
+            let loaded = e.bodies(&text_ids)?;
+            Ok((matched, loaded))
+        })();
+        let (matched, loaded) = match fetched {
+            Ok(v) => v,
+            Err(err) => {
+                self.error("搜索失败", err);
+                return;
+            }
+        };
+        for (k, v) in &loaded {
+            self.bodies.insert(k.clone(), v.clone());
+        }
+        let total = matched.len();
+        let mut rows: Vec<QuickRow> = Vec::new();
+        for id in matched.iter().take(view::QUICK_ROWS) {
+            let Some(brief) = self.items.iter().find(|b| &b.id == id) else {
+                continue;
+            };
+            let badge = if brief.kind == "image" {
+                Some("图像".to_string())
+            } else if !brief.code_lang.is_empty() {
+                Some(
+                    LANGS
+                        .iter()
+                        .find(|(k, _)| *k == brief.code_lang)
+                        .map_or(brief.code_lang.clone(), |(_, name)| (*name).to_string()),
+                )
+            } else {
+                None
+            };
+            let text = if brief.kind == "image" {
+                brief.remark.clone()
+            } else {
+                loaded
+                    .get(id)
+                    .map(|body| body.chars().take(200).collect::<String>())
+                    .unwrap_or_default()
+            };
+            rows.push(QuickRow {
+                id: id.clone(),
+                badge,
+                text,
+            });
+        }
+        let truncated = total > view::QUICK_ROWS;
+        if truncated {
+            rows.truncate(view::QUICK_ROWS - 1);
+        }
+        if self.quick_selected >= rows.len() {
+            self.quick_selected = rows.len().saturating_sub(1);
+        }
+        self.quick_rows = rows;
+        self.quick_total = total;
+        self.quick_truncated = truncated;
+        self.quick_dirty = false;
+    }
+    fn result_at(&self, index: usize) -> Option<Item> {
+        let brief = self.results.get(index).and_then(|slot| self.items.get(*slot))?;
+        self.item_from_brief(brief).or_else(|| {
+            // Not on the cached page (e.g. keyboard navigation after "load
+            // more"): fetch just this one note directly from SQLite.
+            self.engine.as_ref()?.get_item(&brief.id).ok().flatten()
+        })
+    }
+    /// Resolve a brief to a full record by combining it with the on-demand
+    /// body cache. Returns `None` when the body is not cached (should not
+    /// happen for rows that are about to be painted; they are loaded first).
+    fn item_from_brief(&self, brief: &ItemBrief) -> Option<Item> {
+        if brief.kind == "image" {
+            Some(brief.to_item(String::new()))
+        } else {
+            self.bodies.get(&brief.id).map(|body| brief.to_item(body.clone()))
+        }
+    }
+    /// Resolve a note by id using the metadata projection and the body cache.
+    fn item_by_id(&self, id: &str) -> Option<Item> {
+        let brief = self.items.iter().find(|b| b.id == id)?;
+        self.item_from_brief(brief).or_else(|| {
+            self.engine.as_ref()?.get_item(id).ok().flatten()
+        })
+    }
+    fn result_brief(&self, index: usize) -> Option<&ItemBrief> {
         self.results.get(index).and_then(|slot| self.items.get(*slot))
     }
     fn position_of(&self, id: &str) -> Option<usize> {
@@ -462,7 +652,7 @@ impl KuaiTie {
             .iter()
             .position(|slot| self.items.get(*slot).is_some_and(|item| item.id == id))
     }
-    fn selected_item(&self) -> Option<&Item> {
+    fn selected_item(&self) -> Option<Item> {
         self.result_at(self.selected)
     }
     fn show_pins(&self, id: &str) -> bool {
@@ -512,6 +702,57 @@ impl KuaiTie {
         self.batch_ids.clear();
         self.apply_filter();
     }
+    /// Ensure the body cache holds the text for the rows that can be painted
+    /// now: the current page (from `page - 1` to `page`), and always the
+    /// selected row. Older pages are dropped so memory stays bounded no matter
+    /// how large the library or the accumulated "load more" count is.
+    fn load_bodies(&mut self) {
+        let page_start = (self.page.saturating_sub(1)) * view::PAGE;
+        let mut needed: Vec<String> = Vec::new();
+        for idx in page_start..self.results.len().min(self.page * view::PAGE) {
+            if let Some(brief) = self.result_brief(idx) {
+                if brief.kind != "image" {
+                    needed.push(brief.id.clone());
+                }
+            }
+        }
+        if let Some(brief) = self.result_brief(self.selected) {
+            if brief.kind != "image" {
+                needed.push(brief.id.clone());
+            }
+        }
+        needed.sort();
+        needed.dedup();
+        let mut have = std::mem::take(&mut self.bodies);
+        let missing: Vec<String> = needed
+            .iter()
+            .filter(|id| !have.contains_key(*id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            self.bodies = have;
+            return;
+        }
+        let loaded = match self.engine.as_ref() {
+            Some(e) => e.bodies(&missing),
+            None => {
+                self.bodies = have;
+                return;
+            }
+        };
+        match loaded {
+            Ok(loaded) => {
+                have.extend(loaded);
+                let keep: HashSet<&str> = needed.iter().map(String::as_str).collect();
+                have.retain(|id, _| keep.contains(id.as_str()));
+                self.bodies = have;
+            }
+            Err(err) => {
+                self.bodies = have;
+                self.error("读取正文失败", err);
+            }
+        }
+    }
     fn select(&mut self, i: usize) {
         if i < self.results.len() {
             self.selected = i;
@@ -521,18 +762,21 @@ impl KuaiTie {
         let Some(e) = self.engine.as_ref() else {
             return;
         };
-        // Only the rows that can be painted this frame need textures; keeping
-        // every decoded image of a 16k-note library resident would blow up VRAM.
-        let visible = self.page * view::PAGE;
-        let needed: HashSet<&str> = self
-            .results
-            .iter()
-            .take(visible)
-            .filter_map(|slot| self.items.get(*slot))
-            .filter(|i| i.kind == "image" && i.created_ms > 0)
-            .map(|i| i.image_digest.as_str())
-            .collect();
-        self.textures.retain(|k, _| needed.contains(k.as_str()));
+        // Only image rows that can actually be painted this frame need a
+        // texture. In the quick palette images never decode at all: the
+        // original main-push list only shows their remark text.
+        let mut needed: HashSet<String> = HashSet::new();
+        if self.surface == Surface::Main {
+            let page_start = (self.page.saturating_sub(1)) * view::PAGE;
+            for idx in page_start..self.results.len().min(self.page * view::PAGE) {
+                if let Some(i) = self.result_brief(idx) {
+                    if i.kind == "image" && i.created_ms > 0 {
+                        needed.insert(i.image_digest.clone());
+                    }
+                }
+            }
+        }
+        self.textures.retain(|k, _| needed.contains(k));
         let live: HashSet<&str> = self
             .results
             .iter()
@@ -548,7 +792,7 @@ impl KuaiTie {
             self.textures.clear();
         }
         let mut budget = TEXTURE_BUDGET;
-        for digest in needed {
+        for digest in &needed {
             if self.textures.contains_key(digest) {
                 continue;
             }
@@ -573,7 +817,7 @@ impl KuaiTie {
                         ),
                         egui::TextureOptions::LINEAR,
                     );
-                    self.textures.insert(digest.to_string(), tex);
+                    self.textures.insert(digest.clone(), tex);
                 }
             }
         }
@@ -633,13 +877,23 @@ impl KuaiTie {
                 if let Some(pos) = self.position_of(&selected_id) {
                     self.selected = pos;
                 }
+                self.quick_dirty = true;
+                if self.surface == Surface::Quick {
+                    self.refresh_quick();
+                    if let Some(pos) = self.quick_rows.iter().position(|r| r.id == selected_id) {
+                        self.quick_selected = pos;
+                    }
+                }
                 if copied && self.settings.hide_on_copy {
                     // A hotkey-shown window is raised to always-on-top; drop that
                     // level again so the hidden window cannot stay above everything.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                        egui::WindowLevel::Normal,
-                    ));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.hide_window(ctx);
+                }
+                if copied && self.surface == Surface::Quick && !self.settings.hide_on_copy {
+                    // Quick palette never stays as a full library after a copy
+                    // when hiding is disabled: it closes back to the caller's
+                    // main view, preserving the filter.
+                    self.show_full_surface(ctx);
                 }
                 let injected =
                     copied && paste && self.settings.auto_paste && self.settings.hide_on_copy;
@@ -693,8 +947,12 @@ impl KuaiTie {
         });
     }
     fn open_edit(&mut self, id: &str) {
-        let Some(item) = self.items.iter().find(|i| i.id == id).cloned() else {
-            return;
+        // Editing loads the single note directly from SQLite, so notes that
+        // are not on the current page (and therefore have no cached body)
+        // can still be edited without a full-library reload.
+        let item = match self.engine.as_ref().and_then(|e| e.get_item(id).ok().flatten()) {
+            Some(item) => item,
+            None => return,
         };
         let image = if item.kind == "image" {
             self.engine
@@ -1089,52 +1347,21 @@ impl KuaiTie {
         }
     }
     fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        // The id of a registered hotkey is `(modifier bits << 16) | code`, so it
-        // has to be compared with the value returned by `HotKey::id`, not with a
-        // constant of our own.
-        let registered = self.hotkey.id;
+        // Each registered HotKey reports `HotKey::id()`; compare against the
+        // ids we stored for the search slot (0) and the add slot (1).
+        let search_id = self.hotkey.id(0);
+        let add_id = self.hotkey.id(1);
+        let mut events = Vec::new();
         while let Ok(event) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
-            if Some(event.id()) != registered
-                || event.state() != global_hotkey::HotKeyState::Pressed
-            {
-                continue;
+            if event.state() == global_hotkey::HotKeyState::Pressed {
+                events.push(event.id());
             }
-            if self.dialog.is_some() {
-                continue;
-            }
-            if ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
-                // Second press hides the window again ("再按一次隐藏").
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    egui::WindowLevel::Normal,
-                ));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                continue;
-            }
-            if self.mode == Mode::Tag && !self.query.is_empty() {
-                self.query.clear();
-                self.apply_filter();
-            }
-            let pinned = self.pinned_ids();
-            self.query.clear();
-            self.apply_filter();
-            let is_auto_pin = self.mode == Mode::Tag
-                && self.results.len() == 1
-                && pinned.len() == 1
-                && pinned.first().map(String::as_str) == self.result_at(0).map(|i| i.id.as_str());
-            self.batch = false;
-            self.batch_ids.clear();
-            self.menu_note = None;
-            if is_auto_pin {
-                if let Some(item) = self.result_at(0).cloned() {
-                    self.copy(ctx, &item, None, true);
-                }
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    egui::WindowLevel::AlwaysOnTop,
-                ));
-                self.focus_search = true;
+        }
+        for id in events {
+            if Some(id) == add_id {
+                self.on_add_hotkey(ctx);
+            } else if Some(id) == search_id {
+                self.on_search_hotkey(ctx);
             }
         }
         let expired = self
@@ -1146,8 +1373,151 @@ impl KuaiTie {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
+    /// Global "add note" shortcut: open the editor in a fresh form. If the
+    /// window is already focused, show/focus it; if hidden, restore it first.
+    fn on_add_hotkey(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.surface == Surface::Quick {
+            self.leave_quick(ctx);
+        }
+        self.show_main_window(ctx);
+        self.open_new();
+        ctx.request_repaint();
+    }
+    /// Global "search" shortcut: original `handleMainPush` behavior. Opens the
+    /// compact quick-search palette with an empty query; typing filters the
+    /// body/remark in SQLite and shows at most six compact rows.
+    fn on_search_hotkey(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if focused && self.surface == Surface::Quick {
+            // Second press hides the palette ("再按一次隐藏").
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+        self.enter_quick(ctx);
+    }
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+    }
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+    /// Switch the single window to the full library surface.
+    fn show_full_surface(&mut self, ctx: &egui::Context) {
+        self.surface = Surface::Main;
+        if self.window_quick != Some(false) {
+            self.window_quick = Some(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快贴".into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1000.0, 680.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(720.0, 480.0)));
+        }
+        self.show_main_window(ctx);
+        self.load_bodies();
+        self.focus_search = true;
+    }
+    fn enter_quick(&mut self, ctx: &egui::Context) {
+        self.surface = Surface::Quick;
+        self.dialog = None;
+        self.batch = false;
+        self.menu_note = None;
+        self.quick_query.clear();
+        self.quick_selected = 0;
+        self.quick_focus = true;
+        self.quick_scroll_to_selected = false;
+        if self.window_quick != Some(true) {
+            self.window_quick = Some(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KuaiTie · 快速搜索".into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(640.0, 420.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(460.0, 300.0)));
+        }
+        self.refresh_quick();
+        self.show_main_window(ctx);
+        ctx.request_repaint();
+    }
+    /// Return from the quick palette to the full library window without
+    /// losing the user's main-list filter.
+    fn leave_quick(&mut self, ctx: &egui::Context) {
+        if self.surface == Surface::Quick {
+            self.show_full_surface(ctx);
+        }
+    }
+    /// Keyboard behavior of the original main-push list: ↑/↓ (also ←/→ and
+    /// Ctrl+J/K) move the highlight, Enter pastes the highlighted row, Esc
+    /// hides. Ctrl+N opens the full new-note editor.
+    fn quick_keyboard(&mut self, ctx: &egui::Context) {
+        let (enter, up, down, left, right, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        let new_shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N));
+        let (j, k) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::J) && !i.modifiers.ctrl && !i.modifiers.alt,
+                i.key_pressed(Key::K) && !i.modifiers.ctrl && !i.modifiers.alt,
+            )
+        });
+        if new_shortcut {
+            self.leave_quick(ctx);
+            self.open_new();
+            return;
+        }
+        if esc {
+            if !self.quick_query.is_empty() {
+                self.quick_query.clear();
+                self.quick_selected = 0;
+                self.quick_dirty = true;
+            } else {
+                self.hide_window(ctx);
+            }
+            return;
+        }
+        if self.quick_rows.is_empty() {
+            return;
+        }
+        if enter {
+            if let Some(row) = self.quick_rows.get(self.quick_selected) {
+                let id = row.id.clone();
+                if let Some(item) = self.item_by_id(&id) {
+                    self.copy(ctx, &item, None, true);
+                }
+            }
+            return;
+        }
+        if down || right || j {
+            if self.quick_selected + 1 < self.quick_rows.len() {
+                self.quick_selected += 1;
+                self.quick_scroll_to_selected = true;
+            }
+        } else if up || left || k {
+            self.quick_selected = self.quick_selected.saturating_sub(1);
+            self.quick_scroll_to_selected = true;
+        }
+    }
     fn keyboard(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
+            return;
+        }
+        if self.surface == Surface::Quick {
+            self.quick_keyboard(ctx);
             return;
         }
         let search_focus = ctx.memory(|m| m.has_focus(egui::Id::new(SEARCH_ID)));
@@ -1182,7 +1552,7 @@ impl KuaiTie {
             self.show_help = !self.show_help;
         }
         if copy_shortcut && !self.batch {
-            if let Some(item) = self.selected_item().cloned() {
+            if let Some(item) = self.selected_item() {
                 self.copy(ctx, &item, None, false);
             }
             return;
@@ -1211,7 +1581,7 @@ impl KuaiTie {
             if !self.query.is_empty() {
                 self.set_query(String::new());
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hide_window(ctx);
             }
             return;
         }
@@ -1220,7 +1590,7 @@ impl KuaiTie {
             return;
         }
         if esc && !typing {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_window(ctx);
             return;
         }
         if typing && !search_focus {
@@ -1230,7 +1600,7 @@ impl KuaiTie {
             // Enter stays available while the search box has focus: the hint
             // text promises "回车粘贴" for the typed query.
             if enter && !mods.shift {
-                if let Some(item) = self.selected_item().cloned() {
+                if let Some(item) = self.selected_item() {
                     self.copy(ctx, &item, None, true);
                 }
                 return;
@@ -1426,7 +1796,8 @@ impl KuaiTie {
         let total = self.items.len();
         // Count items, not tag links: `tags_with_counts` counts one link per
         // tag, so summing it would under-report "无标签" for multi-tag notes.
-        let untagged = self.items.iter().filter(|i| i.tags.is_empty()).count();
+        // `untagged_count()` answers this in SQL without scanning bodies.
+        let untagged = self.untagged;
         ScrollArea::vertical()
             .id_salt(TAG_SCROLL)
             .auto_shrink([false, false])
@@ -1504,12 +1875,16 @@ impl KuaiTie {
     }
     fn normal_list(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
-        let shown = ((self.page * view::PAGE).min(self.results.len())) as f32;
-        let slots: Vec<usize> = self
-            .results
-            .iter()
-            .take(shown as usize)
-            .cloned()
+        // Paint only the current page. "加载更多" advances `page`; earlier
+        // pages scroll out of the virtual range and are replaced rather than
+        // accumulated, so neither bodies nor laid-out galleys grow without
+        // bound. The original appended pages, but every card above the new
+        // page would have to stay laid out; the user-visible unit is still
+        // the same 12-row page.
+        let page_start = self.page.saturating_sub(1) * view::PAGE;
+        let page_end = (page_start + view::PAGE).min(self.results.len());
+        let slots: Vec<usize> = (page_start..page_end)
+            .filter_map(|idx| self.results.get(idx).copied())
             .collect();
         let mut clicked = None;
         let mut double = None;
@@ -1527,16 +1902,28 @@ impl KuaiTie {
         if self.scroll_reset {
             output = output.vertical_scroll_offset(0.0);
         }
+        // The bodies needed here were fetched by `load_bodies` before paint;
+        // a missing body (e.g. deleted concurrently) skips the card rather
+        // than inventing an empty one.
+        // Pre-resolve the small page into owned records before the paint
+        // closure so the closure borrows the local vectors instead of `self`.
+        let cards: Vec<(usize, Item)> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(local, slot)| {
+                let brief = self.items.get(*slot)?;
+                Some((page_start + local, self.item_from_brief(brief)?))
+            })
+            .collect();
+        let textures = &self.textures;
+        let code_cache = &mut self.code_cache;
+        let batch_ids = &self.batch_ids;
+        let scroll_to_selected = self.scroll_to_selected;
         output.show(ui, |ui| {
-            // Cards have per-item heights, so every card is laid out in order.
-            // Guessing a fixed row height previously produced gaps, overlapping
-            // hit areas and unreachable cards.
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
-            for (idx, slot) in slots.iter().enumerate() {
-                let Some(item) = self.items.get(*slot) else {
-                    continue;
-                };
+            for (idx, item) in &cards {
+                let idx = *idx;
                 let is_selected = idx == selected;
                 let resp = view::note_card(
                     ui,
@@ -1545,12 +1932,12 @@ impl KuaiTie {
                         selected: is_selected,
                         pinned: pinned.contains(&item.id),
                         batch,
-                        checked: self.batch_ids.contains(&item.id),
+                        checked: batch_ids.contains(&item.id),
                         palette: p,
                         _marker: std::marker::PhantomData,
                     },
-                    &self.textures,
-                    &mut self.code_cache,
+                    textures,
+                    code_cache,
                 );
                 if resp.clicked {
                     clicked = Some(idx);
@@ -1571,7 +1958,7 @@ impl KuaiTie {
                     selected_rect = Some(resp.rect);
                 }
             }
-            if self.scroll_to_selected {
+            if scroll_to_selected {
                 if let Some(rect) = selected_rect {
                     ui.scroll_to_rect(rect, None);
                 }
@@ -1579,6 +1966,9 @@ impl KuaiTie {
         });
         self.scroll_reset = false;
         self.scroll_to_selected = false;
+        // A scroll-to-selected may have moved the selection into the visible
+        // window; make sure its body is available for the next paint.
+        self.load_bodies();
         if let Some(idx) = secondary {
             self.selected = idx;
             if let Some(id) = self.result_at(idx).map(|item| item.id.clone()) {
@@ -1591,7 +1981,7 @@ impl KuaiTie {
         }
         if let Some(idx) = double {
             if !self.batch {
-                if let Some(item) = self.result_at(idx).cloned() {
+                if let Some(item) = self.result_at(idx) {
                     self.selected = idx;
                     self.copy(ctx, &item, None, true);
                 }
@@ -1632,12 +2022,25 @@ impl KuaiTie {
         // Footer: how many rows are shown plus incremental paging.
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("{} / {} 条", shown as usize, self.results.len()))
+                RichText::new(format!(
+                    "第 {} / {} 页 · 共 {} 条",
+                    self.page,
+                    self.results.len().div_ceil(view::PAGE).max(1),
+                    self.results.len()
+                ))
                     .size(12.0)
                     .color(p.muted),
             );
-            if shown < self.results.len() as f32 && ui.button("加载更多").clicked() {
+            let pages = self.results.len().div_ceil(view::PAGE).max(1);
+            if self.page > 1 && ui.button("上一页").clicked() {
+                self.page -= 1;
+                self.selected = (self.page - 1) * view::PAGE;
+                self.scroll_reset = true;
+            }
+            if self.page < pages && ui.button("加载更多").clicked() {
                 self.page += 1;
+                self.selected = (self.page - 1) * view::PAGE;
+                self.scroll_reset = true;
             }
         });
     }
@@ -1663,22 +2066,45 @@ impl KuaiTie {
             }
         }
         ui.separator();
+        // Titles for the batch checklist come from the same bounded body cache
+        // as the main list (only the current page is resident). Rows outside
+        // that page show their remark/id until the page changes; this avoids
+        // reading every body of a 16k library while the checklist is open.
+        let page_start = (self.page.saturating_sub(1)) * view::PAGE;
+        let page_end = (page_start + view::PAGE).min(total);
+        let rows: Vec<(usize, ItemBrief, String)> = (0..total)
+            .filter_map(|idx| {
+                let brief = self.results.get(idx).and_then(|slot| self.items.get(*slot))?;
+                let title = if brief.kind == "image" {
+                    if brief.remark.is_empty() {
+                        "（无备注图片）".to_string()
+                    } else {
+                        brief.remark.clone()
+                    }
+                } else if (page_start..page_end).contains(&idx) {
+                    let body = self.bodies.get(&brief.id).map(String::as_str).unwrap_or("");
+                    normalize_capture(&body.chars().take(180).collect::<String>())
+                } else {
+                    if brief.remark.is_empty() {
+                        "（正文按需载入）".to_string()
+                    } else {
+                        brief.remark.clone()
+                    }
+                };
+                Some((idx, brief.clone(), title))
+            })
+            .collect();
+        let mut toggled: Option<(String, bool)> = None;
+        let batch_ids = &self.batch_ids;
         ScrollArea::vertical()
             .id_salt(BATCH_SCROLL)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let rows: Vec<usize> = self.results.clone();
-                for item in rows.iter().filter_map(|slot| self.items.get(*slot)) {
-                    let mut on = self.batch_ids.contains(&item.id);
-                    let title = if item.kind == "image" {
-                        if item.remark.is_empty() {
-                            "（无备注图片）".to_string()
-                        } else {
-                            item.remark.clone()
-                        }
-                    } else {
-                        normalize_capture(&item.content.chars().take(180).collect::<String>())
-                    };
+                for (idx, brief, title) in &rows {
+                    let mut on = batch_ids.contains(&brief.id);
+                    let title_text = title.replace('\n', "  ");
+                    let remark = brief.remark.clone();
+                    let kind = brief.kind.clone();
                     Frame::new()
                         .fill(p.card)
                         .corner_radius(CornerRadius::same(6))
@@ -1686,24 +2112,19 @@ impl KuaiTie {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut on, "").changed() {
-                                    if on {
-                                        self.batch_ids.insert(item.id.clone());
-                                    } else {
-                                        self.batch_ids.remove(&item.id);
-                                    }
+                                    toggled = Some((brief.id.clone(), on));
                                 }
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        RichText::new(view::truncate_chars(
-                                            &title.replace('\n', "  "),
-                                            95,
+                                        RichText::new(format!(
+                                            "{:>3}. {}",
+                                            idx + 1,
+                                            view::truncate_chars(&title_text, 95)
                                         ))
                                         .size(13.5),
                                     );
-                                    if !item.remark.is_empty() && item.kind == "text" {
-                                        ui.label(
-                                            RichText::new(&item.remark).size(12.0).color(p.muted),
-                                        );
+                                    if !remark.is_empty() && kind == "text" {
+                                        ui.label(RichText::new(&remark).size(12.0).color(p.muted));
                                     }
                                 });
                             });
@@ -1711,6 +2132,13 @@ impl KuaiTie {
                     ui.add_space(6.0);
                 }
             });
+        if let Some((id, on)) = toggled {
+            if on {
+                self.batch_ids.insert(id);
+            } else {
+                self.batch_ids.remove(&id);
+            }
+        }
     }
     fn right_rail(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = view::palette(self.dark);
@@ -1726,7 +2154,7 @@ impl KuaiTie {
                 )
                 .on_hover_text("执行粘贴（双击记录 / Enter）");
             if send.clicked() {
-                if let Some(item) = self.selected_item().cloned() {
+                if let Some(item) = self.selected_item() {
                     self.copy(ctx, &item, None, true);
                 }
             }
@@ -1741,7 +2169,7 @@ impl KuaiTie {
                 )
                 .on_hover_text("复制内容（Ctrl+C）");
             if copy.clicked() {
-                if let Some(item) = self.selected_item().cloned() {
+                if let Some(item) = self.selected_item() {
                     self.copy(ctx, &item, None, false);
                 }
             }
@@ -2329,7 +2757,13 @@ impl KuaiTie {
                         if i.kind == "image" {
                             "该图片及其未共享的附件".to_string()
                         } else {
-                            view::truncate_chars(i.content.trim().lines().next().unwrap_or(""), 72)
+                            let body = self
+                                .engine
+                                .as_ref()
+                                .and_then(|e| e.bodies(std::slice::from_ref(&i.id)).ok())
+                                .and_then(|m| m.get(&i.id).cloned())
+                                .unwrap_or_default();
+                            view::truncate_chars(body.trim().lines().next().unwrap_or(""), 72)
                         }
                     })
                     .unwrap_or_default();
@@ -2505,7 +2939,7 @@ impl KuaiTie {
                     });
                 });
             if !action.is_empty() {
-                if let Some(item) = self.items.iter().find(|i| i.id == id).cloned() {
+                if let Some(item) = self.item_by_id(&id) {
                     match action.as_str() {
                         "paste" => self.copy(ctx, &item, None, true),
                         "copy" => self.copy(ctx, &item, None, false),
@@ -2529,20 +2963,195 @@ impl KuaiTie {
             }
         }
     }
+    /// Compact quick-search palette: title bar with search box, at most six
+    /// rows, and the original "共搜索到 N 条记录，查看更多..." hint. No sidebar,
+    /// no full cards, no image decoding; only the text needed for the prefix
+    /// of each visible row was loaded by `refresh_quick`.
+    fn quick_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let p = view::palette(self.dark);
+        let mut leave = false;
+        let empty_query = self.quick_query.trim().is_empty();
+        Frame::new()
+            .fill(p.bg)
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("备忘搜索").size(15.0).strong());
+                    ui.label(RichText::new("KuaiTie").size(11.5).color(p.accent));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("打开主界面").size(11.5).color(p.muted)).frame(false))
+                            .clicked()
+                        {
+                            leave = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let edit = ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    TextEdit::singleline(&mut self.quick_query)
+                        .id(egui::Id::new(QUICK_SEARCH_ID))
+                        .hint_text("搜索正文或备注，空格分隔多个词…")
+                        .margin(Margin::symmetric(10, 6)),
+                );
+                if self.quick_focus {
+                    edit.request_focus();
+                    self.quick_focus = false;
+                }
+                if edit.changed() {
+                    self.quick_selected = 0;
+                    self.quick_scroll_to_selected = false;
+                    self.quick_dirty = true;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+            });
+        if leave {
+            self.leave_quick(ctx);
+            return;
+        }
+        let rows = std::mem::take(&mut self.quick_rows);
+        let truncated = self.quick_truncated;
+        let total = self.quick_total;
+        let selected = self.quick_selected;
+        let scroll_to_selected = self.quick_scroll_to_selected;
+        let mut chosen: Option<usize> = None;
+        let mut rects: Vec<Option<egui::Rect>> = vec![None; rows.len()];
+        let mut scroll = ScrollArea::vertical()
+            .id_salt(QUICK_SCROLL)
+            .auto_shrink([false, false]);
+        if scroll_to_selected {
+            scroll = scroll.max_height((ui.available_height() - 30.0).max(80.0));
+        }
+        scroll.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if empty_query {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("输入关键词搜索快贴").size(14.0).color(p.muted));
+                    ui.label(RichText::new("Enter 粘贴 · Esc 关闭").size(11.5).color(p.muted));
+                });
+            } else if rows.is_empty() {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("没有找到匹配的记录").size(14.0).color(p.muted));
+                });
+            } else {
+                for (idx, row) in rows.iter().enumerate() {
+                    let is_sel = idx == selected;
+                    let bg = if is_sel { p.accent.gamma_multiply(0.16) } else { p.card };
+                    let border = if is_sel { p.accent } else { p.line };
+                    let r = Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if let Some(badge) = &row.badge {
+                                    let color = if badge == "图像" { view::AMBER } else { p.accent };
+                                    let _ = view::chip(ui, badge, color);
+                                    ui.add_space(2.0);
+                                }
+                                let flat = row.text.replace(['\r', '\n'], " ");
+                                let text = if flat.is_empty() { "（空）" } else { flat.as_str() };
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).size(13.5).color(p.text))
+                                        .truncate(),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    rects[idx] = Some(r.rect);
+                    if r.clicked() || r.double_clicked() {
+                        chosen = Some(idx);
+                    }
+                }
+                if truncated {
+                    ui.add_space(2.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("共搜索到 {} 条记录，查看更多...", total))
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    });
+                }
+            }
+            if scroll_to_selected {
+                if let Some(rect) = rects.get(selected).and_then(|r| *r) {
+                    ui.scroll_to_rect(rect, None);
+                }
+            }
+        });
+        self.quick_scroll_to_selected = false;
+        self.quick_rows = rows;
+        if let Some(idx) = chosen {
+            self.quick_selected = idx;
+            if let Some(row) = self.quick_rows.get(idx) {
+                let id = row.id.clone();
+                if let Some(item) = self.item_by_id(&id) {
+                    self.copy(ctx, &item, None, true);
+                }
+            }
+        }
+        ui.add_space(2.0);
+        if !empty_query && !self.quick_rows.is_empty() {
+            ui.label(
+                RichText::new(format!("{} 条匹配 · Enter 粘贴 · ↑↓ 选择 · Esc 关闭", self.quick_total))
+                    .size(11.0)
+                    .color(p.muted),
+            );
+        }
+        if self.quick_dirty {
+            self.refresh_quick();
+        }
+    }
+    fn toast_overlay(&self, ctx: &egui::Context, toast: &Toast, p: Palette) {
+        let color = match toast.kind {
+            ToastKind::Info => p.accent,
+            ToastKind::Success => Color32::from_rgb(56, 142, 60),
+            ToastKind::Warning => Color32::from_rgb(237, 108, 2),
+            ToastKind::Error => view::ERROR,
+        };
+        egui::Area::new(egui::Id::new("kuaite-toast"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(if p.dark {
+                        Color32::from_rgb(68, 69, 72)
+                    } else {
+                        Color32::from_rgb(50, 50, 52)
+                    })
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&toast.text).size(13.0).color(Color32::WHITE));
+                    });
+            });
+    }
     fn overlays(&mut self, ctx: &egui::Context) {
         let p = view::palette(self.dark);
         if self.show_help {
             let mut open = self.show_help;
             let mut apply_hotkey = false;
             egui::Window::new("KuaiTie 快捷键与设置").collapsible(false).resizable(false).default_width(510.0).show(ctx,|ui|{
-                ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("全局热键唤出并聚焦搜索（默认 Ctrl+Alt+Space）；再按一次隐藏。");
+                ui.label(RichText::new("搜索与粘贴").strong().size(15.0));ui.label("快速搜索热键（默认 Ctrl+Alt+Space）打开紧凑搜索窗：只查正文和备注，最多显示 6 条，Enter 粘贴；再按一次隐藏。");
+                ui.label("添加快捷热键（默认 Ctrl+Alt+N）直接打开新增记录表单。");
                 ui.label("Enter：复制选中记录并发送 Ctrl+V；Esc：清除搜索或隐藏窗口。");
                 ui.label("↑ ↓ ← →：切换记录；Ctrl+C：仅复制，不自动粘贴；双击：执行粘贴。");
                 ui.separator();ui.label(RichText::new("整理").strong().size(15.0));ui.label("Ctrl+N：新增；Ctrl+E：编辑；Delete：删除；Ctrl+,：打开本说明。");
                 ui.label("批量：勾选记录后追加标签；只有“无标签”视图使用未分类筛选。");
                 ui.label("标签置顶：进入具体标签，右键或点击右侧图钉。标签下仅一条置顶且全部置顶时，从外部唤出不搜索直接粘贴。");
                 ui.separator();ui.label(RichText::new("全局热键").strong().size(15.0));
-                ui.horizontal(|ui|{ui.add(TextEdit::singleline(&mut self.hotkey_input).hint_text("Ctrl+Alt+Space").desired_width(190.0));if ui.button("应用").clicked(){apply_hotkey=true;}});
+                ui.horizontal(|ui|{ui.label("快速搜索");ui.add(TextEdit::singleline(&mut self.hotkey_search_input).hint_text("Ctrl+Alt+Space").desired_width(170.0));});
+                ui.horizontal(|ui|{ui.label("添加记录");ui.add(TextEdit::singleline(&mut self.hotkey_add_input).hint_text("Ctrl+Alt+N").desired_width(170.0));if ui.button("应用").clicked(){apply_hotkey=true;}});
                 ui.label(RichText::new("格式：Ctrl / Alt / Shift + 字母、F1–F12 或 Space；仅当 KuaiTie 运行时生效。").size(12.0).color(p.muted));
                 ui.checkbox(&mut self.settings.hide_on_copy,"复制后隐藏主窗口，返回之前使用的应用");ui.checkbox(&mut self.settings.auto_paste,"执行粘贴时发送 Ctrl+V（物理按住修饰键时跳过注入）");
                 ui.separator();ui.label(RichText::new("隐私与迁移").strong().size(15.0));ui.label("不需要登录、联网或 uTools。数据文件位于本地数据目录；导入只读取指定 JSON 与图片附件。");ui.label("文本条目以纯文本显示，图片只解码 PNG / JPEG。备份中的删除墓碑作为历史保留，不显示为记录。");
@@ -2550,17 +3159,42 @@ impl KuaiTie {
             });
             self.show_help = open;
             if apply_hotkey {
-                match self.hotkey.register(&self.hotkey_input) {
-                    Ok(()) => {
-                        self.hotkey_saved = true;
-                        self.settings.hotkey = self.hotkey_input.clone();
-                        self.save_settings();
-                        self.toast(ToastKind::Success, "全局热键已更新");
+                let mut all_ok = true;
+                let mut messages: Vec<String> = Vec::new();
+                let inputs = [
+                    (0usize, self.hotkey_search_input.clone()),
+                    (1usize, self.hotkey_add_input.clone()),
+                ];
+                for (slot, input) in inputs {
+                    match self.hotkey.register(slot, &input) {
+                        Ok(()) => {
+                            self.hotkey_saved[slot] = true;
+                            if slot == 0 {
+                                self.settings.hotkey = input;
+                            } else {
+                                self.settings.hotkey_add = input;
+                            }
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            self.hotkey_saved[slot] = false;
+                            messages.push(format!("{e}"));
+                        }
                     }
-                    Err(e) => self.toast(ToastKind::Warning, format!("{e}")),
                 }
-            } else if self.settings.hotkey != self.hotkey_input && self.hotkey.current.is_some() {
-                self.hotkey_saved = false;
+                if all_ok {
+                    self.save_settings();
+                    self.toast(ToastKind::Success, "全局热键已更新");
+                } else {
+                    self.toast(ToastKind::Warning, messages.join("；"));
+                }
+            } else {
+                if self.settings.hotkey != self.hotkey_search_input && self.hotkey.has(0) {
+                    self.hotkey_saved[0] = false;
+                }
+                if self.settings.hotkey_add != self.hotkey_add_input && self.hotkey.has(1) {
+                    self.hotkey_saved[1] = false;
+                }
             }
         }
         if let Some(toast) = &self.toast {
@@ -2591,24 +3225,6 @@ impl KuaiTie {
     }
 }
 
-fn item_matches(item: &Item, query: &str, mode: Mode, tag: &str) -> bool {
-    let tag_ok = match mode {
-        Mode::All => true,
-        Mode::Untagged => item.tags.is_empty(),
-        Mode::Tag => item.tags.iter().any(|t| t == tag),
-    };
-    if !tag_ok {
-        return false;
-    }
-    let hay = if item.kind == "image" {
-        item.remark.to_lowercase()
-    } else {
-        format!("{}\n{}", item.content, item.remark).to_lowercase()
-    };
-    query
-        .split_whitespace()
-        .all(|term| hay.contains(&term.to_lowercase()))
-}
 fn default_data_root() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         PathBuf::from(local).join("KuaiTie")
@@ -2662,6 +3278,21 @@ impl eframe::App for KuaiTie {
         self.load_scroll_cleared(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
+        if self.surface == Surface::Quick {
+            self.quick_keyboard(ctx);
+            if self.quick_dirty {
+                self.refresh_quick();
+            }
+            let p = view::palette(self.dark);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
+                .show(ctx, |ui| self.quick_view(ctx, ui));
+            if let Some(toast) = &self.toast {
+                self.toast_overlay(ctx, toast, p);
+            }
+            return;
+        }
+        self.load_bodies();
         self.load_textures(ctx);
         self.keyboard(ctx);
         let p = view::palette(self.dark);
@@ -2765,7 +3396,7 @@ impl eframe::App for KuaiTie {
                                             } else {
                                                 "仅复制模式"
                                             },
-                                            if self.hotkey_saved { "●" } else { "!" }
+                                            if self.hotkey_saved.iter().all(|ok| *ok) { "●" } else { "!" }
                                         ))
                                         .size(11.5)
                                         .color(p.muted),

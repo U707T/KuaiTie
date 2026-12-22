@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rusqlite = { version = "0.32.1", features = ["bundled", "functions"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

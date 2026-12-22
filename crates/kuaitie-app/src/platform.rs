@@ -138,8 +138,94 @@ pub fn paste_foreground() {}
 #[cfg(feature = "desktop")]
 pub struct Hotkey {
     manager: Mutex<Option<global_hotkey::GlobalHotKeyManager>>,
-    pub current: Option<global_hotkey::hotkey::HotKey>,
-    pub id: Option<u32>,
+    current: [Option<global_hotkey::hotkey::HotKey>; HOTKEY_SLOTS],
+    ids: [Option<u32>; HOTKEY_SLOTS],
+}
+
+/// Slot 0 opens quick search; slot 1 opens the new-note editor.
+#[cfg(feature = "desktop")]
+pub const HOTKEY_SLOTS: usize = 2;
+
+#[cfg(feature = "desktop")]
+fn build_hotkey(label: &str) -> Result<global_hotkey::hotkey::HotKey> {
+    let chord = crate::hotkeys::parse(label).ok_or_else(|| anyhow!("热键格式无效"))?;
+    if !chord.ctrl && !chord.alt && !chord.shift {
+        bail!("热键需要 Ctrl、Alt 或 Shift 修饰键");
+    }
+    let code = match chord.key {
+        crate::hotkeys::Key::Space => global_hotkey::hotkey::Code::Space,
+        crate::hotkeys::Key::Char(c) => match c.to_ascii_uppercase() {
+            'A' => global_hotkey::hotkey::Code::KeyA,
+            'B' => global_hotkey::hotkey::Code::KeyB,
+            'C' => global_hotkey::hotkey::Code::KeyC,
+            'D' => global_hotkey::hotkey::Code::KeyD,
+            'E' => global_hotkey::hotkey::Code::KeyE,
+            'F' => global_hotkey::hotkey::Code::KeyF,
+            'G' => global_hotkey::hotkey::Code::KeyG,
+            'H' => global_hotkey::hotkey::Code::KeyH,
+            'I' => global_hotkey::hotkey::Code::KeyI,
+            'J' => global_hotkey::hotkey::Code::KeyJ,
+            'K' => global_hotkey::hotkey::Code::KeyK,
+            'L' => global_hotkey::hotkey::Code::KeyL,
+            'M' => global_hotkey::hotkey::Code::KeyM,
+            'N' => global_hotkey::hotkey::Code::KeyN,
+            'O' => global_hotkey::hotkey::Code::KeyO,
+            'P' => global_hotkey::hotkey::Code::KeyP,
+            'Q' => global_hotkey::hotkey::Code::KeyQ,
+            'R' => global_hotkey::hotkey::Code::KeyR,
+            'S' => global_hotkey::hotkey::Code::KeyS,
+            'T' => global_hotkey::hotkey::Code::KeyT,
+            'U' => global_hotkey::hotkey::Code::KeyU,
+            'V' => global_hotkey::hotkey::Code::KeyV,
+            'W' => global_hotkey::hotkey::Code::KeyW,
+            'X' => global_hotkey::hotkey::Code::KeyX,
+            'Y' => global_hotkey::hotkey::Code::KeyY,
+            'Z' => global_hotkey::hotkey::Code::KeyZ,
+            '0' => global_hotkey::hotkey::Code::Digit0,
+            '1' => global_hotkey::hotkey::Code::Digit1,
+            '2' => global_hotkey::hotkey::Code::Digit2,
+            '3' => global_hotkey::hotkey::Code::Digit3,
+            '4' => global_hotkey::hotkey::Code::Digit4,
+            '5' => global_hotkey::hotkey::Code::Digit5,
+            '6' => global_hotkey::hotkey::Code::Digit6,
+            '7' => global_hotkey::hotkey::Code::Digit7,
+            '8' => global_hotkey::hotkey::Code::Digit8,
+            '9' => global_hotkey::hotkey::Code::Digit9,
+            _ => bail!("不支持的热键字母或数字"),
+        },
+        crate::hotkeys::Key::F(n) => match n {
+            1 => global_hotkey::hotkey::Code::F1,
+            2 => global_hotkey::hotkey::Code::F2,
+            3 => global_hotkey::hotkey::Code::F3,
+            4 => global_hotkey::hotkey::Code::F4,
+            5 => global_hotkey::hotkey::Code::F5,
+            6 => global_hotkey::hotkey::Code::F6,
+            7 => global_hotkey::hotkey::Code::F7,
+            8 => global_hotkey::hotkey::Code::F8,
+            9 => global_hotkey::hotkey::Code::F9,
+            10 => global_hotkey::hotkey::Code::F10,
+            11 => global_hotkey::hotkey::Code::F11,
+            12 => global_hotkey::hotkey::Code::F12,
+            _ => bail!("全局热键支持 F1–F12"),
+        },
+    };
+    let modifiers = global_hotkey::hotkey::Modifiers::empty()
+        | if chord.ctrl {
+            global_hotkey::hotkey::Modifiers::CONTROL
+        } else {
+            global_hotkey::hotkey::Modifiers::empty()
+        }
+        | if chord.alt {
+            global_hotkey::hotkey::Modifiers::ALT
+        } else {
+            global_hotkey::hotkey::Modifiers::empty()
+        }
+        | if chord.shift {
+            global_hotkey::hotkey::Modifiers::SHIFT
+        } else {
+            global_hotkey::hotkey::Modifiers::empty()
+        };
+    Ok(global_hotkey::hotkey::HotKey::new(Some(modifiers), code))
 }
 
 #[cfg(feature = "desktop")]
@@ -147,100 +233,37 @@ impl Hotkey {
     pub fn new() -> Self {
         Self {
             manager: Mutex::new(None),
-            current: None,
-            id: None,
+            current: [None; HOTKEY_SLOTS],
+            ids: [None; HOTKEY_SLOTS],
         }
     }
-    pub fn register(&mut self, label: &str) -> Result<()> {
-        let chord = crate::hotkeys::parse(label).ok_or_else(|| anyhow!("热键格式无效"))?;
-        if !chord.ctrl && !chord.alt && !chord.shift {
-            bail!("热键需要 Ctrl、Alt 或 Shift 修饰键");
+    pub fn id(&self, slot: usize) -> Option<u32> {
+        self.ids.get(slot).copied().flatten()
+    }
+    pub fn has(&self, slot: usize) -> bool {
+        self.id(slot).is_some()
+    }
+    pub fn register(&mut self, slot: usize, label: &str) -> Result<()> {
+        if slot >= HOTKEY_SLOTS {
+            bail!("热键槽位无效");
         }
-        let code = match chord.key {
-            crate::hotkeys::Key::Space => global_hotkey::hotkey::Code::Space,
-            crate::hotkeys::Key::Char(c) => match c.to_ascii_uppercase() {
-                'A' => global_hotkey::hotkey::Code::KeyA,
-                'B' => global_hotkey::hotkey::Code::KeyB,
-                'C' => global_hotkey::hotkey::Code::KeyC,
-                'D' => global_hotkey::hotkey::Code::KeyD,
-                'E' => global_hotkey::hotkey::Code::KeyE,
-                'F' => global_hotkey::hotkey::Code::KeyF,
-                'G' => global_hotkey::hotkey::Code::KeyG,
-                'H' => global_hotkey::hotkey::Code::KeyH,
-                'I' => global_hotkey::hotkey::Code::KeyI,
-                'J' => global_hotkey::hotkey::Code::KeyJ,
-                'K' => global_hotkey::hotkey::Code::KeyK,
-                'L' => global_hotkey::hotkey::Code::KeyL,
-                'M' => global_hotkey::hotkey::Code::KeyM,
-                'N' => global_hotkey::hotkey::Code::KeyN,
-                'O' => global_hotkey::hotkey::Code::KeyO,
-                'P' => global_hotkey::hotkey::Code::KeyP,
-                'Q' => global_hotkey::hotkey::Code::KeyQ,
-                'R' => global_hotkey::hotkey::Code::KeyR,
-                'S' => global_hotkey::hotkey::Code::KeyS,
-                'T' => global_hotkey::hotkey::Code::KeyT,
-                'U' => global_hotkey::hotkey::Code::KeyU,
-                'V' => global_hotkey::hotkey::Code::KeyV,
-                'W' => global_hotkey::hotkey::Code::KeyW,
-                'X' => global_hotkey::hotkey::Code::KeyX,
-                'Y' => global_hotkey::hotkey::Code::KeyY,
-                'Z' => global_hotkey::hotkey::Code::KeyZ,
-                '0' => global_hotkey::hotkey::Code::Digit0,
-                '1' => global_hotkey::hotkey::Code::Digit1,
-                '2' => global_hotkey::hotkey::Code::Digit2,
-                '3' => global_hotkey::hotkey::Code::Digit3,
-                '4' => global_hotkey::hotkey::Code::Digit4,
-                '5' => global_hotkey::hotkey::Code::Digit5,
-                '6' => global_hotkey::hotkey::Code::Digit6,
-                '7' => global_hotkey::hotkey::Code::Digit7,
-                '8' => global_hotkey::hotkey::Code::Digit8,
-                '9' => global_hotkey::hotkey::Code::Digit9,
-                _ => bail!("不支持的热键字母或数字"),
-            },
-            crate::hotkeys::Key::F(n) => match n {
-                1 => global_hotkey::hotkey::Code::F1,
-                2 => global_hotkey::hotkey::Code::F2,
-                3 => global_hotkey::hotkey::Code::F3,
-                4 => global_hotkey::hotkey::Code::F4,
-                5 => global_hotkey::hotkey::Code::F5,
-                6 => global_hotkey::hotkey::Code::F6,
-                7 => global_hotkey::hotkey::Code::F7,
-                8 => global_hotkey::hotkey::Code::F8,
-                9 => global_hotkey::hotkey::Code::F9,
-                10 => global_hotkey::hotkey::Code::F10,
-                11 => global_hotkey::hotkey::Code::F11,
-                12 => global_hotkey::hotkey::Code::F12,
-                _ => bail!("全局热键支持 F1–F12"),
-            },
-        };
-        let modifiers = global_hotkey::hotkey::Modifiers::empty()
-            | if chord.ctrl {
-                global_hotkey::hotkey::Modifiers::CONTROL
-            } else {
-                global_hotkey::hotkey::Modifiers::empty()
+        let hk = build_hotkey(label)?;
+        for other in 0..HOTKEY_SLOTS {
+            if other != slot && self.current[other].is_some_and(|existing| existing == hk) {
+                bail!("两个全局热键不能相同：{label}");
             }
-            | if chord.alt {
-                global_hotkey::hotkey::Modifiers::ALT
-            } else {
-                global_hotkey::hotkey::Modifiers::empty()
-            }
-            | if chord.shift {
-                global_hotkey::hotkey::Modifiers::SHIFT
-            } else {
-                global_hotkey::hotkey::Modifiers::empty()
-            };
-        let hk = global_hotkey::hotkey::HotKey::new(Some(modifiers), code);
+        }
         let mut guard = self.manager.lock().map_err(|_| anyhow!("热键锁失效"))?;
         if guard.is_none() {
             *guard = Some(global_hotkey::GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?);
         }
         let mgr = guard.as_ref().unwrap();
-        let previous = self.current;
+        let previous = self.current[slot];
         if let Some(old) = previous {
             let _ = mgr.unregister(old);
         }
-        self.current = None;
-        self.id = None;
+        self.current[slot] = None;
+        self.ids[slot] = None;
         if mgr.register(hk).is_err() {
             // Keep the previously working chord instead of leaving the user
             // without any global hotkey after a failed edit.
@@ -249,8 +272,8 @@ impl Hotkey {
                 None => false,
             };
             if let (true, Some(old)) = (restored, previous) {
-                self.current = Some(old);
-                self.id = Some(old.id());
+                self.current[slot] = Some(old);
+                self.ids[slot] = Some(old.id());
             }
             let message = if restored {
                 format!("热键已被其他程序占用：{label}，已恢复原热键")
@@ -259,8 +282,8 @@ impl Hotkey {
             };
             return Err(anyhow!(message));
         }
-        self.current = Some(hk);
-        self.id = Some(hk.id());
+        self.current[slot] = Some(hk);
+        self.ids[slot] = Some(hk.id());
         Ok(())
     }
 }
@@ -268,8 +291,10 @@ impl Hotkey {
 impl Drop for Hotkey {
     fn drop(&mut self) {
         if let Ok(guard) = self.manager.lock() {
-            if let (Some(mgr), Some(hk)) = (guard.as_ref(), self.current) {
-                let _ = mgr.unregister(hk);
+            if let Some(mgr) = guard.as_ref() {
+                for hk in self.current.iter().flatten() {
+                    let _ = mgr.unregister(*hk);
+                }
             }
         }
     }

@@ -7,6 +7,7 @@
 | `plugin.json` | 原插件 manifest | 核对命令入口、`mainPush` 列表与字段命名 |
 | `index.html` / `original-main.min.js` | 原插件前端脚本 | 核对内容规整（dedent/CRLF）、标签代码与摘要规则的原始实现 |
 | `preload.js` | 原插件 preload | 核对附件摘要格式（`md5-` + MD5 的 base64）、图片类型与 10 MB 上限 |
+| `original-style.css` | 原插件样式表（从打包脚本抽出，仅作布局对照） | 核对卡片圆角、间距、按钮位置与深色配色 |
 
 ## 边界
 

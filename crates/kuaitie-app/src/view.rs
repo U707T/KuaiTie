@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const PAGE: usize = 12;
+/// Original `handleMainPush` renders at most six rows in the quick list.
+pub const QUICK_ROWS: usize = 6;
 pub const AMBER: Color32 = Color32::from_rgb(250, 159, 35);
 pub const ERROR: Color32 = Color32::from_rgb(211, 47, 47);
 

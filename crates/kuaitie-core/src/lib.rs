@@ -268,6 +268,47 @@ impl Item {
             })
     }
 }
+/// List-only projection of a note. It deliberately has no `content`: the
+/// desktop list keeps 16k+ of these in memory and fetches full bodies only
+/// for the cards currently loaded, so rendering never depends on loading the
+/// whole library into RAM.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemBrief {
+    pub id: String,
+    pub kind: String,
+    pub remark: String,
+    pub code_lang: String,
+    pub created_ms: i64,
+    pub rev: String,
+    pub tags: Vec<String>,
+    pub image_digest: String,
+    pub image_mime: String,
+    pub image_bytes: u64,
+    pub use_count: i64,
+    pub last_used_ms: i64,
+}
+impl ItemBrief {
+    /// Combine a brief with a body fetched on demand into the full record the
+    /// card renderer and editor expect.
+    pub fn to_item(&self, content: String) -> Item {
+        Item {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            content,
+            remark: self.remark.clone(),
+            content_type: String::new(),
+            code_lang: self.code_lang.clone(),
+            created_ms: self.created_ms,
+            rev: self.rev.clone(),
+            tags: self.tags.clone(),
+            image_digest: self.image_digest.clone(),
+            image_mime: self.image_mime.clone(),
+            image_bytes: self.image_bytes,
+            use_count: self.use_count,
+            last_used_ms: self.last_used_ms,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Tag {
     pub code: String,
@@ -939,6 +980,24 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
+#[cfg(feature = "rusqlite")]
+fn row_to_brief(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemBrief> {
+    Ok(ItemBrief {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        remark: row.get(2)?,
+        code_lang: row.get(3)?,
+        created_ms: row.get(4)?,
+        rev: row.get(5)?,
+        tags: Vec::new(),
+        image_digest: row.get(6)?,
+        image_mime: row.get(7)?,
+        image_bytes: row.get::<_, i64>(8)? as u64,
+        use_count: row.get(9)?,
+        last_used_ms: row.get(10)?,
+    })
+}
+
 /// Private scratch directory for in-memory engines, so their content-addressed
 /// blobs never collide with another engine or with the shared temp root.
 #[cfg(feature = "rusqlite")]
@@ -946,6 +1005,44 @@ fn unique_temp_root() -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("kuaitie-memory-{}-{seq}", std::process::id()))
+}
+
+/// Register the small Unicode-aware substring predicate used by `query` and
+/// `search_ids`. SQLite's own `lower()`/`LIKE` only fold ASCII, while the
+/// original plugin used a case-insensitive JavaScript RegExp over the whole
+/// string; keeping the predicate in Rust gives both the same semantics
+/// (`str::to_lowercase` + substring). SQLite calls it once per row, so body
+/// text is never collected into a process-wide in-memory snapshot.
+#[cfg(feature = "rusqlite")]
+fn register_search_functions(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "kuaitie_has",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let raw = ctx.get_raw(0);
+            let hay = raw.as_str().unwrap_or("");
+            let raw = ctx.get_raw(1);
+            let needle = raw.as_str().unwrap_or("");
+            if needle.is_empty() {
+                return Ok(false);
+            }
+            // Fast path for the common ASCII query: SQLite's `lower` only folds
+            // ASCII, and for an ASCII needle the folded haystack is enough to
+            // decide without allocating a second lowercase copy of the term.
+            if needle.is_ascii() && hay.is_ascii() {
+                // Both sides ASCII: byte-wise folding is exact and avoids two
+                // Unicode-lowercase allocations for the common Latin case.
+                Ok(hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()))
+            } else {
+                // Full Unicode lowercasing matches the original JS `/i`
+                // RegExp: `İ` folds to `i` + combining dot, `Ä` to `ä`.
+                Ok(hay.to_lowercase().contains(&needle.to_lowercase()))
+            }
+        },
+    )?;
+    Ok(())
 }
 
 #[cfg(feature = "rusqlite")]
@@ -981,6 +1078,7 @@ impl Engine {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
         )?;
+        register_search_functions(&conn)?;
         let mut engine = Self {
             conn,
             root,
@@ -995,6 +1093,7 @@ impl Engine {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        register_search_functions(&conn)?;
         let mut engine = Self {
             conn,
             root,
@@ -1341,6 +1440,113 @@ impl Engine {
             deleted_tags,
         })
     }
+    /// Lightweight list of every live note: metadata and tags only, never the
+    /// body. The desktop list holds this projection instead of a full snapshot,
+    /// then loads bodies for the visible page on demand (`items_by_ids`).
+    pub fn briefs(&self) -> Result<Vec<ItemBrief>> {
+        let mut stmt = self.conn.prepare("SELECT i.id,i.kind,i.remark,i.code_lang,i.created_ms,i.rev,COALESCE(i.image_digest,''),i.image_mime,i.image_bytes,COALESCE(u.count,0),COALESCE(u.use_at_ms,0) FROM items i LEFT JOIN usage_log u ON u.item_id=i.id ORDER BY MAX(COALESCE(u.use_at_ms,0),i.created_ms) DESC, i.id ASC")?;
+        let mut items: Vec<ItemBrief> = stmt
+            .query_map([], row_to_brief)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut by_item: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut tag_stmt = self
+                .conn
+                .prepare("SELECT item_id,tag_code FROM item_tags ORDER BY item_id,rank")?;
+            let mut rows = tag_stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let item_id: String = row.get(0)?;
+                let tag_code: String = row.get(1)?;
+                by_item.entry(item_id).or_default().push(tag_code);
+            }
+        }
+        for item in &mut items {
+            item.tags = by_item.remove(&item.id).unwrap_or_default();
+        }
+        Ok(items)
+    }
+    /// Fetch bodies for a small set of ids. Unknown ids are skipped. This is
+    /// the only per-note text read on the rendering path.
+    pub fn bodies(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        // Chunked at 500 ids keeps the SQL under SQLite's variable limit even
+        // when a caller asks for every id.
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id,content FROM items WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                out.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            }
+        }
+        Ok(out)
+    }
+    /// Build the `WHERE` fragment for a filter: every whitespace-separated
+    /// term must occur in the note body (or remark), case-insensitively with
+    /// Unicode lowercasing. Images match their remark only, as in the
+    /// original plugin. Terms are escaped for `instr` by using the SQL
+    /// function instead of LIKE, so `%`, `_` and regex metacharacters are
+    /// literal.
+    fn search_clause(q: &str) -> (String, Vec<String>) {
+        let terms: Vec<String> = q.split_whitespace().map(str::to_string).collect();
+        let mut sql = String::new();
+        for _ in &terms {
+            sql.push_str(" AND (kuaitie_has(CASE WHEN i.kind='image' THEN i.remark ELSE i.content || char(10) || i.remark END, ?))");
+        }
+        (sql, terms)
+    }
+    /// Matching ids for the main list, in the same order `query` uses, with
+    /// the same tag filter. This runs inside SQLite so the app does not keep
+    /// every note body in RAM just to type a search term.
+    pub fn search_ids(&self, q: &str, tag: &str, limit: usize) -> Result<Vec<String>> {
+        let (clause, terms) = Self::search_clause(q);
+        let mut sql = String::from("SELECT i.id FROM items i WHERE 1=1");
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if tag == "empty" {
+            sql.push_str(" AND NOT EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id)");
+        } else if !tag.is_empty() {
+            sql.push_str(" AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)");
+            params.push(tag.to_string().into());
+        }
+        sql.push_str(&clause);
+        params.extend(terms.into_iter().map(rusqlite::types::Value::from));
+        let pins = if tag.is_empty() || tag == "empty" {
+            Vec::new()
+        } else {
+            self.pin_ids(tag)?
+        };
+        // Order in SQL by recency; pinned ids are applied after, exactly as
+        // `query` does, so the two APIs cannot disagree on order.
+        sql.push_str(" ORDER BY MAX(COALESCE((SELECT u.use_at_ms FROM usage_log u WHERE u.item_id=i.id),0),i.created_ms) DESC, i.id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut ids: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !pins.is_empty() {
+            let rank = |id: &str| {
+                pins.iter()
+                    .position(|pinned| pinned.as_str() == id)
+                    .unwrap_or(usize::MAX)
+            };
+            ids.sort_by(|a, b| rank(a).cmp(&rank(b)));
+        }
+        ids.truncate(limit);
+        Ok(ids)
+    }
+    /// Count notes with no tag at all, for the sidebar. `tags_with_counts`
+    /// counts one link per tag and therefore cannot answer this.
+    pub fn untagged_count(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items i WHERE NOT EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
     pub fn export_json(&self, path: &Path) -> Result<()> {
         let temp = path.with_extension("kuaite-exporting");
         fs::write(&temp, serde_json::to_vec(&self.snapshot()?)?)?;
@@ -1454,45 +1660,54 @@ impl Engine {
     }
     /// Search is performed on a consistent snapshot so a 16k+ note library and
     /// multi-term queries cannot disagree with the visible list. Every term must
-    /// match content or remark, case-insensitively for ASCII; images match their
-    /// remark only, exactly like the original. Pinned notes come first in pin
-    /// order, then the most recently used or created notes.
+    /// match content or remark, case-insensitively (Unicode lowercasing, the
+    /// same folding the original JavaScript RegExp used); images match their
+    /// remark only. Pinned notes come first in pin order, then the most
+    /// recently used or created notes.
     pub fn query(&self, q: &str, tag: &str, limit: usize) -> Result<Vec<Item>> {
-        let mut items = self.snapshot()?.items;
+        let (clause, terms) = Self::search_clause(q);
+        let mut sql = String::from("SELECT i.id,i.kind,i.content,i.remark,i.content_type,i.code_lang,i.created_ms,i.rev,COALESCE(i.image_digest,''),i.image_mime,i.image_bytes,COALESCE(u.count,0),COALESCE(u.use_at_ms,0) FROM items i LEFT JOIN usage_log u ON u.item_id=i.id WHERE 1=1");
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if tag == "empty" {
+            sql.push_str(" AND NOT EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id)");
+        } else if !tag.is_empty() {
+            sql.push_str(" AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id=i.id AND it.tag_code=?)");
+            params.push(tag.to_string().into());
+        }
+        sql.push_str(&clause);
+        params.extend(terms.into_iter().map(rusqlite::types::Value::from));
+        sql.push_str(" ORDER BY MAX(COALESCE(u.use_at_ms,0),i.created_ms) DESC, i.id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut items: Vec<Item> = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), row_to_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
         let pins = if tag.is_empty() || tag == "empty" {
             Vec::new()
         } else {
             self.pin_ids(tag)?
         };
-        let terms: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
-        items.retain(|item| {
-            if tag == "empty" {
-                if !item.tags.is_empty() {
-                    return false;
-                }
-            } else if !tag.is_empty() && !item.tags.iter().any(|code| code.as_str() == tag) {
-                return false;
-            }
-            let haystack = if item.kind == "image" {
-                item.remark.to_lowercase()
-            } else {
-                format!("{}\n{}", item.content, item.remark).to_lowercase()
+        if !pins.is_empty() {
+            let rank = |id: &str| {
+                pins.iter()
+                    .position(|pinned| pinned.as_str() == id)
+                    .unwrap_or(usize::MAX)
             };
-            terms.iter().all(|term| haystack.contains(term))
-        });
-        let rank = |id: &str| {
-            pins.iter()
-                .position(|pinned| pinned.as_str() == id)
-                .unwrap_or(usize::MAX)
-        };
-        let recency = |item: &Item| item.last_used_ms.max(item.created_ms);
-        items.sort_by(|a, b| {
-            rank(&a.id)
-                .cmp(&rank(&b.id))
-                .then_with(|| recency(b).cmp(&recency(a)))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+            items.sort_by_key(|item| rank(&item.id));
+        }
         items.truncate(limit);
+        // Attach tags only to the rows actually returned. A broad query on a
+        // 16k library no longer runs one tag query per matched note.
+        if !items.is_empty() {
+            let mut tag_stmt = self
+                .conn
+                .prepare("SELECT tag_code FROM item_tags WHERE item_id=? ORDER BY rank")?;
+            for item in &mut items {
+                item.tags = tag_stmt
+                    .query_map(params![&item.id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+        }
         Ok(items)
     }
     /// Add a text note. Callers normally pass `normalize_capture` output.
@@ -2306,5 +2521,98 @@ mod tests {
         fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
         assert!(read_legacy_backup(&p).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn unicode_case_folding_terms_and_literal_wildcards() {
+        let e = Engine::open_in_memory().unwrap();
+        let a = e
+            .add_text("Straße mit Ümlaut 100%_literal", "Äußerung", &[], "")
+            .unwrap();
+        // Unicode lowercasing matches the original JS `/i` behavior better
+        // than SQLite's ASCII-only LIKE/lower: accented letters fold (`Ä` to
+        // `ä`), LIKE metacharacters are literal terms, and like JavaScript
+        // `/i`, `ß` does not equal `ss`.
+        assert!(e.query("STRASSE", "", 10).unwrap().is_empty());
+        assert_eq!(e.query("straße", "", 10).unwrap().len(), 1);
+        // U+0130 lowercases to "i" + combining dot: an ASCII-only fast path
+        // would miss this, so the Unicode branch is required whenever either
+        // side is non-ASCII.
+        let dotted = e.add_text("İSTANBUL", "", &[], "").unwrap();
+        assert_eq!(e.query("i̇stanbul", "", 10).unwrap()[0].id, dotted.id);
+        assert_eq!(e.query("äußerung", "", 10).unwrap().len(), 1);
+        assert_eq!(e.query("100%_literal", "", 10).unwrap().len(), 1);
+        assert_eq!(e.query("%", "", 10).unwrap().len(), 1);
+        assert_eq!(e.query("_", "", 10).unwrap().len(), 1);
+        assert!(e.query("Ümlaut 100%", "", 10).unwrap().len() == 1);
+        assert!(e.query("umlaut", "", 10).unwrap().is_empty());
+        assert!(e.query("STRASSE mit", "", 10).unwrap()[0].id == a.id);
+        // Search only matches body or remark, never ids.
+        assert!(e.query("collection", "", 10).unwrap().is_empty());
+    }
+    #[test]
+    fn briefs_and_bodies_match_snapshot_and_search_ids_agree_with_query() {
+        let e = Engine::open_in_memory().unwrap();
+        let tag = e.add_tag("工作").unwrap();
+        let other = e.add_tag("其他").unwrap();
+        let a = e
+            .add_text("alpha body one", "备注一", &[tag.code.clone()], "rust")
+            .unwrap();
+        let b = e.add_text("Beta alpha body", "", &[], "").unwrap();
+        let c = e
+            .add_text("gamma", "", &[tag.code.clone(), other.code.clone()], "")
+            .unwrap();
+        e.record_use(&c.id).unwrap();
+        e.set_pins(&tag.code, &[a.id.clone()]).unwrap();
+        let briefs = e.briefs().unwrap();
+        let snap = e.snapshot().unwrap();
+        assert_eq!(briefs.len(), snap.items.len());
+        for brief in &briefs {
+            let full = snap.items.iter().find(|i| i.id == brief.id).unwrap();
+            assert_eq!(brief.tags, full.tags);
+            assert_eq!(brief.remark, full.remark);
+            assert_eq!(brief.code_lang, full.code_lang);
+            assert_eq!(brief.last_used_ms, full.last_used_ms);
+        }
+        // The projection has no body field at all; bodies are fetched by id.
+        let bodies = e.bodies(&[a.id.clone(), c.id.clone(), "missing".into()]).unwrap();
+        assert_eq!(bodies.get(&a.id).map(String::as_str), Some("alpha body one"));
+        assert_eq!(bodies.get(&c.id).map(String::as_str), Some("gamma"));
+        assert_eq!(bodies.len(), 2);
+        assert!(e.bodies(&[]).unwrap().is_empty());
+        for (q, tag) in [
+            ("", ""),
+            ("alpha", ""),
+            ("ALPHA", ""),
+            ("alpha 备注", ""),
+            ("", "empty"),
+            ("", tag.code.as_str()),
+            ("alpha", tag.code.as_str()),
+            ("gamma", other.code.as_str()),
+            ("nomatch", ""),
+        ] {
+            let by_query: Vec<String> = e.query(q, tag, 100).unwrap().into_iter().map(|i| i.id).collect();
+            let by_ids = e.search_ids(q, tag, 100).unwrap();
+            assert_eq!(by_query, by_ids, "query/search_ids diverged for q={q:?} tag={tag:?}");
+        }
+        // Limit and tag counts are applied in SQL, not by truncating the wrong order.
+        let all_ids = e.search_ids("", "", 100).unwrap();
+        assert_eq!(e.search_ids("", "", 1).unwrap(), vec![all_ids[0].clone()]);
+        assert_eq!(e.untagged_count().unwrap(), 1);
+        assert_eq!(e.query("alpha", tag.code.as_str(), 1).unwrap()[0].id, a.id);
+        let _ = &b;
+    }
+    #[test]
+    fn images_search_only_remark_and_text_does_not_match_old_remark_join() {
+        let e = Engine::open_in_memory().unwrap();
+        let img = e
+            .add_image_bytes(b"\x89PNG\r\n\x1a\nsearch", "image/png", "橙色图片", &[])
+            .unwrap();
+        assert_eq!(e.query("橙色", "", 10).unwrap().len(), 1);
+        assert!(e.query("image/png", "", 10).unwrap().is_empty());
+        assert_eq!(e.query("橙色", "", 10).unwrap()[0].id, img.id);
+        // Terms cannot span the boundary between remark and body as one token.
+        let a = e.add_text("bodyonly", "remarkonly", &[], "").unwrap();
+        assert!(e.query("remarkonlybodyonly", "", 10).unwrap().is_empty());
+        assert_eq!(e.query("remarkonly bodyonly", "", 10).unwrap()[0].id, a.id);
     }
 }
