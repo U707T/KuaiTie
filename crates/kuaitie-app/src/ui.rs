@@ -4629,13 +4629,14 @@ impl eframe::App for KuaiTie {
         self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
-        // A native hidden window may still receive a queued egui redraw (for
-        // example one requested just before SW_HIDE). Process wake commands and
-        // deferred capture above, but do not rebuild or paint the whole library
-        // until a hotkey or tray command makes it visible again. Some Windows
-        // graphics backends keep producing redraws for a hidden viewport; cap
-        // that path to one cheap wake-up per second instead of letting it spin.
-        if !self.window_visible {
+        // The custom title-bar minimize button only minimizes the native
+        // viewport; unlike close-to-tray it does not change `window_visible`.
+        // Some Windows graphics backends still deliver redraws for a minimized
+        // viewport, so do not rebuild or paint the library in either background
+        // state. Keep a slow wake-up so restore/hotkey state is picked up even
+        // if the backend does not issue an immediate redraw on restore.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.window_visible || minimized {
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
