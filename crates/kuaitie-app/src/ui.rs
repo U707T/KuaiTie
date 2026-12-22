@@ -2768,7 +2768,7 @@ impl KuaiTie {
                                 .hint_text("标签（可直接在 uTools 中搜索使用）")
                                 .desired_width(ui.available_width().max(180.0)),
                         )
-                    });
+                    })
                 })
                 .inner
                 .inner;
