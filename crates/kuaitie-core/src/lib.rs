@@ -2545,7 +2545,8 @@ mod tests {
         assert_eq!(e.query("_", "", 10).unwrap().len(), 1);
         assert!(e.query("Ümlaut 100%", "", 10).unwrap().len() == 1);
         assert!(e.query("umlaut", "", 10).unwrap().is_empty());
-        assert!(e.query("STRASSE mit", "", 10).unwrap()[0].id == a.id);
+        assert_eq!(e.query("straße mit", "", 10).unwrap()[0].id, a.id);
+        assert!(e.query("STRASSE mit", "", 10).unwrap().is_empty());
         // Search only matches body or remark, never ids.
         assert!(e.query("collection", "", 10).unwrap().is_empty());
     }
