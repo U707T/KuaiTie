@@ -2649,7 +2649,11 @@ impl KuaiTie {
                                         .size(13.5),
                                     );
                                     if !remark.is_empty() && kind == "text" {
-                                        ui.label(RichText::new(&remark).size(12.0).color(p.muted));
+                                        ui.label(
+                                            RichText::new(remark.clone())
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        );
                                     }
                                 });
                             });
