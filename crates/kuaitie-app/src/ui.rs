@@ -283,6 +283,10 @@ pub struct KuaiTie {
     window_pinned: bool,
     close_hint_shown: bool,
     allow_quit: bool,
+    /// Authoritative application-side visibility. `ViewportInfo::focused` can
+    /// remain stale after `Visible(false)`, so hotkey toggling must not rely on
+    /// it alone to decide whether the overlay is currently on screen.
+    window_visible: bool,
     /// Window currently presented: full library or the compact search palette.
     surface: Surface,
     /// Text typed into the quick-search palette. Kept separate from the main
@@ -434,6 +438,7 @@ impl KuaiTie {
             window_pinned: false,
             close_hint_shown: false,
             allow_quit: false,
+            window_visible: true,
             surface: Surface::Main,
             quick_query: String::new(),
             tag_matches: Vec::new(),
@@ -1422,11 +1427,15 @@ impl KuaiTie {
             return;
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        if focused && self.surface == Surface::Quick {
-            self.hide_window(ctx);
-            return;
+        match crate::hotkeys::search_press_action(
+            self.window_visible,
+            focused,
+            self.surface == Surface::Quick,
+        ) {
+            crate::hotkeys::SearchPress::HideQuick => self.hide_window(ctx),
+            crate::hotkeys::SearchPress::RefocusQuick => self.show_quick_window(ctx),
+            crate::hotkeys::SearchPress::ShowQuick => self.enter_quick(ctx),
         }
-        self.enter_quick(ctx);
     }
     fn apply_quick_size(&mut self, ctx: &egui::Context) {
         let monitor_h = ctx
@@ -1445,6 +1454,7 @@ impl KuaiTie {
         )));
     }
     fn show_quick_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -1454,6 +1464,7 @@ impl KuaiTie {
         ctx.request_repaint();
     }
     fn show_main_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.window_pinned {
@@ -1465,6 +1476,7 @@ impl KuaiTie {
         ctx.request_repaint();
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::Normal,
         ));
@@ -3039,6 +3051,9 @@ impl KuaiTie {
                 self.toast(ToastKind::Success, format!("快捷键已更新为 {label}"));
             }
             Err(e) => {
+                if e.to_string().contains("已恢复原热键") {
+                    self.hotkey_saved[slot] = true;
+                }
                 self.hotkey_message = Some(format!("{e}"));
                 self.toast(ToastKind::Warning, format!("{e}"));
             }
