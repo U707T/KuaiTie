@@ -181,3 +181,49 @@ clipboard_changed = True
 实测（真实 16,715 条库，最终制品）：工作集 ≈ 357 MB（索引化前 384 MB），私有内存 ≈ 337 MB，17 线程，关闭正常。剩余占用主要来自 wgpu 驱动映射与内嵌 CJK 字体图集，而不是结果集。
 
 仍可继续的方向（未实施）：让列表只保留摘要、正文按需从 SQLite 读取，可把常驻内存再压到几十 MB；代价是滚动时增加查询与缓存逻辑。
+
+## 7. 按需渲染、双热键与悬浮搜索条（run 50981407983，提交 884349f）
+
+本轮改动全部通过 GitHub Actions（runner 上编译/测试，本机未安装或调用 Rust）：
+
+| 步骤 | 结果 |
+|---|---|
+| Guard tracked files / Cache / Toolchain / Format | success |
+| Lint（`cargo clippy --locked --workspace --all-targets -- -D clippy::correctness`） | success |
+| Core tests（新增 Unicode 大小写、通配符字面量、briefs/bodies 与 search_ids 一致性、仅备注搜索等回归） | success |
+| App logic tests（离屏 egui 渲染） | success |
+| App unit tests（热键解析含默认添加热键） | success |
+| Build desktop and CLI（release） | success |
+| CLI smoke test against synthetic fixtures | success |
+| Package portable Windows app and CLI | success |
+| upload-artifact ×2 | success |
+
+最终制品（run [50981407983](https://github.com/U707T/KuaiTie/actions/runs/50981407983)）：
+
+```text
+C99EB5AFEAEB4A398DA6118477AD5D19680FAED2AFBB49CF3256B968B10AB598  KuaiTie-windows-x64.zip
+99C2B3380F30AC2A0CEF1563505721E686DD5A7981B7258B80C8264FD75C6F66  KuaiTie.exe（28,989,952 B）
+C6072B5357DC9DF75F469CCB370ED3BED3F83D77D41A6677D224CE70D5BA6C85  kuaitie-cli.exe（2,347,520 B）
+```
+
+本机用最终制品做的进程级验证（隔离数据目录，不触碰真实库）：
+
+```text
+启动后进程存活，标题 KuaiTie · 快贴，工作集约 261 MB
+RegisterHotKey 探测（Ctrl+Alt+Space / Ctrl+Alt+N）：
+  启动前：0 / 0（空闲）
+  运行中：1409 / 1409（均被 KuaiTie 注册占用）
+  退出后：0 / 0（均已释放）
+```
+
+实现要点：
+
+- **两个全局热键**：`Ctrl+Alt+Space` 呼出快速搜索悬浮条，`Ctrl+Alt+N` 直接打开新增记录表单；两者都可在设置中修改，且拒绝相同组合；注册失败会回滚到旧热键。
+- **悬浮条**：单窗口切换到 Quick surface，窗口缩为 640×420 并定位到屏幕上方居中，只有搜索框、最多 6 条紧凑结果行（图像只显示备注、文本/代码显示正文前 200 字符）和计数提示；不渲染侧栏/完整卡片，不解码图片。
+- **标签搜索**：悬浮条内显示标签 chips，点击即按该标签过滤，再点一次取消；`Tab` 在所有标签间循环；只选标签、不输关键词也可列出该标签的条目。主窗口的标签筛选与内容搜索同样在 SQLite 中完成。
+- **按需渲染/读取**：`Engine::briefs()` 只取元数据与标签（不含正文），界面常驻的是 `Vec<ItemBrief>`；`Engine::bodies(ids)` 只为当前页（12 条）和选中项按需取正文，翻页后旧页正文被丢弃。列表只布局当前页，「加载更多 / 上一页」切换页。代码高亮 galley 与图片纹理只针对当前页生成/上传；快速条完全不触发图片解码。
+- **搜索下推 SQLite**：`Engine::search_ids()` / `query()` 用 Rust 注册的 `kuaitie_has` 标量函数（Unicode 小写 + 子串，`%`、`_` 等按字面匹配）在 SQL 内过滤并排序，只返回匹配 id；`query()` 仅给最终返回的行附加标签。`untagged_count()` 用 SQL 统计无标签条目。
+- 说明：16,715 条真实库本机用 Python 复现同一 UDF 做只读基准，单关键词约 150–160 ms（冷读约 740 ms）；列表加载与输入不再搬运/复制全部正文。
+
+本机虚拟显示适配器（GameViewer/OrayIdd）下 GPU 窗口的 GDI 截图仍为空白（裸 eframe 对照同样如此），悬浮条的实际像素外观需在物理显示器确认；进程、热键占用与离屏 egui 渲染由上述自动化覆盖。
+
