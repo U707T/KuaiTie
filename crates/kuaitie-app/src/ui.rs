@@ -4608,6 +4608,13 @@ impl eframe::App for KuaiTie {
         self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
+        // A native hidden window may still receive a queued egui redraw (for
+        // example one requested just before SW_HIDE). Process wake commands and
+        // deferred capture above, but do not rebuild or paint the whole library
+        // until a hotkey or tray command makes it visible again.
+        if !self.window_visible {
+            return;
+        }
         let p = view::palette(self.dark);
 
         if self.surface == Surface::Quick {
