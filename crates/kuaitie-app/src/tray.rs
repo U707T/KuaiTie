@@ -33,16 +33,17 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, MF_SEPARATOR, MF_STRING,
-        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_POPUP,
+        GetWindowLongPtrW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+        GWLP_USERDATA, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const TRAY_WINDOW_CLASS: &str = "KuaiTieTrayHost";
     const TRAY_CALLBACK: u32 = WM_APP + 1;
     const TRAY_WAKE: u32 = WM_APP + 2;
+    const TRAY_REBUILD: u32 = WM_APP + 3;
     const NIN_SELECT: u32 = 0x400;
     const MENU_OPEN: u32 = 1;
     const MENU_QUICK: u32 = 2;
@@ -64,6 +65,10 @@ mod imp {
     struct TrayProcState {
         ctx: eframe::egui::Context,
         events: Sender<TrayEvent>,
+        /// Id of the Explorer "TaskbarCreated" broadcast. Explorer sends it
+        /// with `SendMessage`, so it reaches `tray_proc` while `run` is waiting
+        /// in `GetMessageW` and is never returned by `GetMessageW` itself.
+        taskbar_created: u32,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -157,6 +162,15 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // Explorer announces a restarted taskbar with a broadcast that is
+        // delivered straight to this procedure. Hand it to the message loop as
+        // a posted message so the icon is re-added from `run`.
+        if let Some(state) = state_of(hwnd) {
+            if state.taskbar_created != 0 && msg == state.taskbar_created {
+                PostMessageW(hwnd, TRAY_REBUILD, 0, 0);
+                return 0;
+            }
+        }
         if msg == TRAY_CALLBACK {
             if let Some(state) = state_of(hwnd) {
                 // NOTIFYICON_VERSION_4 puts the notification code in the low
@@ -242,7 +256,16 @@ mod imp {
             let _ = ready.send(Err("无法从内嵌 PNG 创建托盘图标".into()));
             return;
         }
-        let state = Box::new(TrayProcState { ctx, events });
+        // Explorer broadcasts a registered window message after it restarts.
+        // Every icon was dropped with the old taskbar, so the tray has to add
+        // its icon again or it disappears until the process is restarted.
+        let taskbar_created = wide("TaskbarCreated");
+        let wm_taskbar_created = unsafe { RegisterWindowMessageW(taskbar_created.as_ptr()) };
+        let state = Box::new(TrayProcState {
+            ctx,
+            events,
+            taskbar_created: wm_taskbar_created,
+        });
         let state_ptr = Box::into_raw(state);
         let mut nid = empty_nid(hwnd, hicon);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
@@ -284,6 +307,20 @@ mod imp {
             let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
             if got <= 0 {
                 break;
+            }
+            // `tray_proc` forwards the Explorer broadcast here as TRAY_REBUILD
+            // (a sent message never surfaces from GetMessageW itself); the raw
+            // id is kept as well in case a shell delivers it as a normal one.
+            if msg.message == TRAY_REBUILD
+                || (wm_taskbar_created != 0 && msg.message == wm_taskbar_created)
+            {
+                // Re-adding restores the pre-restart icon; the shell also needs
+                // the version-4 callback layout re-applied for the new instance.
+                unsafe {
+                    Shell_NotifyIconW(NIM_ADD, &nid);
+                    Shell_NotifyIconW(NIM_SETVERSION, &versioned);
+                }
+                continue;
             }
             if msg.message == TRAY_WAKE {
                 let mut stop = false;

@@ -16,16 +16,27 @@ mod view;
 
 /// Release builds use the Windows GUI subsystem, so a console launched with
 /// `KuaiTie --version` gets no stdout by default. Attach to the caller's console
-/// (when there is one) and write there; without a console this is a no-op.
-#[cfg(all(windows, feature = "desktop"))]
+/// (when there is one) and write there; without a console this is a no-op. The
+/// signature must stay identical on every platform because the `--version`
+/// call site is only gated on the `desktop` feature.
+#[cfg(feature = "desktop")]
 fn print_to_console(text: &str) {
-    use std::io::Write;
-    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        // No parent console (or attaching failed): CONOUT$ would not be a valid
+        // handle, so do not open it and lose nothing else.
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+            return;
+        }
+        if let Ok(mut out) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+            let _ = writeln!(out, "{text}");
+        }
     }
-    if let Ok(mut out) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
-        let _ = writeln!(out, "{text}");
+    #[cfg(not(windows))]
+    {
+        println!("{text}");
     }
 }
 

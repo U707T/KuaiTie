@@ -69,12 +69,12 @@ pub fn read_clipboard_text() -> Option<String> {
 }
 
 #[cfg(all(feature = "desktop", windows))]
-pub fn paste_foreground() {
+pub fn paste_foreground() -> bool {
     // The caller already waited for the OS to hide KuaiTie's window and to give
     // focus back to the previous application.
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_V,
+        SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
     };
     // Never inject V while a physical modifier is down: Ctrl/Alt+V is a
     // different shortcut and would act on the wrong window.
@@ -106,7 +106,7 @@ pub fn paste_foreground() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     if held() {
-        return;
+        return false;
     }
     let key = |vk: u16, flags: u32| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -122,25 +122,26 @@ pub fn paste_foreground() {
     };
     let inputs = [
         key(VK_CONTROL, 0),
-        key(VK_MENU, 0),
         key(VK_V, 0),
         key(VK_V, KEYEVENTF_KEYUP),
-        key(VK_MENU, KEYEVENTF_KEYUP),
         key(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
-        );
-    }
+        )
+    };
+    sent as usize == inputs.len()
 }
 
 /// Non-Windows desktop builds keep the same call site; there is no synthetic
 /// Ctrl+V to send, so the copy still happens and only the paste is skipped.
 #[cfg(all(feature = "desktop", not(windows)))]
-pub fn paste_foreground() {}
+pub fn paste_foreground() -> bool {
+    false
+}
 
 /// Native window visibility helpers for the single KuaiTie viewport.
 ///
@@ -157,7 +158,24 @@ pub mod window {
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
     pub fn set_main(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        // The HWND is published on the first frame and used later by the hotkey
+        // and tray threads. A destroyed (or recycled) handle must never be
+        // stored: those threads would then act on an unrelated window.
+        if hwnd != 0 && unsafe { IsWindow(hwnd as _) } == 0 {
+            return;
+        }
         MAIN_HWND.store(hwnd, Ordering::SeqCst);
+    }
+
+    /// Drop the published handle once the native window is gone, so a later
+    /// hotkey or tray command cannot target a stale/rewritten HWND value.
+    ///
+    /// The viewport teardown calls this; the attribute keeps the bin crate
+    /// warning-free until that call site exists.
+    #[allow(dead_code)]
+    pub fn clear_main() {
+        MAIN_HWND.store(0, Ordering::SeqCst);
     }
 
     pub fn main() -> isize {
@@ -195,11 +213,14 @@ pub mod window {
     /// explicitly). `topmost` requests the floating overlay level.
     pub fn show(hwnd: isize, topmost: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+            SetWindowPos, ShowWindowAsync, HWND_NOTOPMOST, HWND_TOPMOST, SWP_ASYNCWINDOWPOS,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
         };
         unsafe {
-            ShowWindow(hwnd as _, SW_SHOW);
+            // The hotkey/tray threads call these helpers while the UI thread may
+            // be inside its own window call, so never block on a synchronous
+            // cross-thread window message.
+            ShowWindowAsync(hwnd as _, SW_SHOW);
             SetWindowPos(
                 hwnd as _,
                 if topmost {
@@ -211,15 +232,15 @@ pub mod window {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
             );
         }
     }
 
     pub fn hide(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SW_HIDE,
+            SetWindowPos, ShowWindowAsync, HWND_NOTOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
         };
         unsafe {
             SetWindowPos(
@@ -229,9 +250,9 @@ pub mod window {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
             );
-            ShowWindow(hwnd as _, SW_HIDE);
+            ShowWindowAsync(hwnd as _, SW_HIDE);
         }
     }
 
@@ -240,12 +261,12 @@ pub mod window {
     /// just pressed (our thread received the foreground-lock permission).
     pub fn focus(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow,
+            BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync,
             SW_RESTORE,
         };
         unsafe {
             if IsIconic(hwnd as _) != 0 {
-                ShowWindow(hwnd as _, SW_RESTORE);
+                ShowWindowAsync(hwnd as _, SW_RESTORE);
             }
             if GetForegroundWindow() != hwnd as _ {
                 BringWindowToTop(hwnd as _);
@@ -256,19 +277,44 @@ pub mod window {
 
     /// Per-monitor centred position and size for the floating search overlay.
     pub fn place(hwnd: isize, width: f32, height: f32, top_fraction: f32, ppp: f32) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, SetWindowPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
             SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
         };
         unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             let w = (width * ppp).round() as i32;
             let h = (height * ppp).round() as i32;
-            let x = vx + ((vw - w) as f32 * 0.5).max(0.0) as i32;
-            let y = vy + ((vh - h) as f32 * top_fraction).max(0.0) as i32;
+            // Centre on the display that owns the window, not on the whole
+            // virtual desktop: on a multi-monitor setup the virtual desktop
+            // centre falls into the seam between two screens.
+            let mut work: Option<(i32, i32, i32, i32)> = None;
+            if hwnd != 0 {
+                let monitor = MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST);
+                if !monitor.is_null() {
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut info) != 0 {
+                        let rc = info.rcWork;
+                        work = Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top));
+                    }
+                }
+            }
+            // No usable monitor (or no HWND yet): keep the virtual-desktop
+            // calculation so the overlay still lands somewhere sensible.
+            let (left, top, area_w, area_h) = match work {
+                Some(area) => area,
+                None => (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ),
+            };
+            let x = left + ((area_w - w) / 2).max(0);
+            let y = top + (((area_h - h) as f32) * top_fraction).max(0.0) as i32;
             SetWindowPos(
                 hwnd as _,
                 std::ptr::null_mut(),
@@ -487,12 +533,22 @@ mod win_hotkey {
                 .name("kuaitie-hotkeys".into())
                 .spawn(move || run(ctx, events, rx, ready_tx))
                 .expect("启动全局热键线程失败");
+            // A timeout leaves `thread_id` at 0. The thread is then left to
+            // detach in `Drop` (its queue cannot be woken without an id), and
+            // `register` reports the service as unavailable instead of failing
+            // on every later chord.
             let thread_id = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(0);
             Self {
                 tx,
                 thread_id,
                 join: Some(join),
             }
+        }
+
+        /// Whether the hotkey thread published its message-queue id in time.
+        #[allow(dead_code)]
+        pub fn is_ready(&self) -> bool {
+            self.thread_id != 0
         }
 
         pub fn register(&mut self, slot: usize, label: &str) -> Result<()> {
@@ -521,6 +577,9 @@ mod win_hotkey {
     impl Drop for Hotkey {
         fn drop(&mut self) {
             let _ = self.tx.send(Request::Stop);
+            // Without a published thread id there is no message queue to wake;
+            // posting to 0 would go to the current thread's queue instead. Wait
+            // briefly and then let the (already stopping) thread detach.
             if self.thread_id != 0 {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WAKE, 0, 0);
@@ -553,6 +612,10 @@ impl Hotkey {
         _events: std::sync::mpsc::Sender<HotkeyAction>,
     ) -> Self {
         Self
+    }
+    #[allow(dead_code)]
+    pub fn is_ready(&self) -> bool {
+        false
     }
     pub fn register(&mut self, _slot: usize, _label: &str) -> Result<()> {
         bail!("全局热键仅支持 Windows")

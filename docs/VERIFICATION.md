@@ -7,6 +7,7 @@
 - 本机（Windows）**没有**安装或调用 Rust 工具链：`rustc` / `cargo` / `rustup` / `rustfmt` 均不在 PATH 中，仓库内也没有 `target/`。
 - 全部 Rust 编译、格式检查、Clippy、单元测试、离屏界面渲染测试、release 构建、空目录冒烟与打包都在 GitHub Actions 的 `windows-latest` 托管 runner 上完成（工作流 `.github/workflows/ci.yml`）。
 - 本地只执行：源码编辑、`actionlint` 校验工作流、`python -m py_compile`/运行合成备份生成器、下载并运行 CI 产物中的 CLI 做端到端验收。
+- 本机**没有** rustfmt：工作区必须是 rustfmt-clean，CI 的 `cargo fmt --all --check` 是硬门禁；本地只能靠逐行宽度核对（rustfmt 默认 100 列，CJK 按双宽计）与括号/`use`/类型复核来保证。
 
 ## 2. CI 运行证据
 
@@ -16,7 +17,7 @@
 |---|---|
 | Guard tracked files（无凭据/数据库/真实备份） | success |
 | Rust toolchain（runner only） | success |
-| Format Rust sources on runner | success |
+| Format Rust sources on runner（现为 `Format check (rustfmt, read-only)`） | success |
 | Lint（`clippy -D clippy::correctness`） | success |
 | Core tests（导入、搜索、标签、置顶、图片、规整算法） | success |
 | App logic tests（离屏 egui 渲染 + 卡片/语法着色/缓存） | success |
@@ -112,19 +113,20 @@ export --sqlite：items 16715 / tags 13581 / integrity_check = ok
 期间顺带确认并修掉两个真实缺陷：
 
 1. 应用原为 console 子系统，双击会多出一个黑色控制台窗口 → 改为 `windows_subsystem = "windows"`，并让 `--version` 通过 `AttachConsole` 输出到调用方终端；
-2. 渲染后端改为**优先 wgpu（DX12）、失败自动回退 OpenGL**，可用 `KUAITE_RENDERER=glow|wgpu` 强制指定，便于在远程/虚拟显示环境里切换。
+2. 渲染后端改为**默认 OpenGL（Glow），无法启动时自动回退 wgpu（DX12）**，可用 `KUAITE_RENDERER=glow|wgpu` 强制指定单个后端，便于在远程/虚拟显示环境里切换。以代码为准：`crates/kuaitie-app/src/main.rs` 的默认后端是 Glow，回退目标是 Wgpu；强制指定时不再回退。
 
 界面视觉验收需要在**物理显示器**（或在远程工具里关闭虚拟显示适配器后）进行；其余行为均已由测试与 CLI 端到端覆盖。
 
 
 ### 4.5 最终制品的进程级确认
 
-用 run 50899212252 的制品、以真实迁移库（16,715 条）启动并枚举该进程的全部顶层窗口：
+用 run 50899212252 的制品、以真实迁移库（16,715 条）启动并枚举该进程的全部顶层窗口。
+需要说明后端：那次运行早于「默认 Glow」的改动（`f90fe62` 起默认后端为 OpenGL），当时的默认就是 prefer wgpu，因此 **wgpu 是默认选中的，不是用 `KUAITE_RENDERER` 强制的**；下面的窗口类名只反映**当时**的默认配置，不代表现版本会默认走 wgpu：
 
 ```text
 Window Class              vis=True    <- 主窗口，标题 "KuaiTie · 快贴"
 global_hotkey_app         vis=False   <- 全局热键管理器已初始化
-wgpu Device Class ...     vis=False   <- 实际使用 wgpu(DX12) 后端
+wgpu Device Class ...     vis=False   <- 当时默认后端为 wgpu(DX12)；现版本默认 Glow
 Winit Thread Event Target vis=True
 MSCTFIME UI / IME         vis=False
 （没有 ConsoleWindowClass -> 已确认不再弹出黑色控制台）

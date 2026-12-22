@@ -21,50 +21,93 @@ fn usage() -> &'static str {
 info / search / export 要求数据目录里已有 kuaitie.db；import 只写入新的空目录。\n\
 export 不会覆盖已有目标文件。JSON 导出是只读快照，不能作为 import 的输入源。\n\
 退出码：成功 0，任何错误 1（错误打印到 stderr，只包含本地路径与原因）。\n\
-导入不会修改原始备份或任何 uTools 文件。默认数据目录由桌面应用选择。"
+导入不会修改原始备份或任何 uTools 文件。数据目录也可用环境变量 KUAITE_DATA 指定，\n\
+--data 优先。"
 }
 
+/// Counts both spellings of one option, `--key value` and `--key=value`, so any
+/// call site can reject a duplicate the same way. `flag` is called once per
+/// option and rescans `args`, so the count has to happen inside it.
+fn option_hits(args: &[String], key: &str) -> usize {
+    let with_equals = format!("{key}=");
+    let mut hits = 0;
+    for arg in args {
+        if arg.as_str() == key || arg.starts_with(&with_equals) {
+            hits += 1;
+        }
+    }
+    hits
+}
 /// Reads an option in either `--key value` or `--key=value` form. Both forms are
 /// equivalent; specifying the same option twice is rejected instead of silently
 /// using one of them.
 fn flag(args: &[String], key: &str) -> Result<Option<String>> {
-    let mut seen = args
-        .iter()
-        .filter(|s| s.as_str() == key || s.starts_with(&format!("{key}=")));
-    let next = seen.next();
-    if seen.next().is_some() {
-        bail!("{key} 重复指定");
+    let hits = option_hits(args, key);
+    if hits > 1 {
+        bail!("选项 {key} 重复指定");
     }
-    if next.is_some() {
-        if let Some(pos) = args.iter().position(|s| s == key) {
-            let value = args.get(pos + 1).ok_or_else(|| anyhow!("{key} 缺少参数"))?;
-            if value.starts_with("--") {
-                bail!("{key} 缺少参数");
-            }
-            return Ok(Some(value.clone()));
+    if hits == 0 {
+        return Ok(None);
+    }
+    let with_equals = format!("{key}=");
+    if let Some(pos) = args.iter().position(|s| s == key) {
+        let value = match args.get(pos + 1) {
+            Some(value) => value,
+            None => bail!("选项 {key} 缺少取值"),
+        };
+        if value.starts_with("--") {
+            bail!("选项 {key} 缺少取值");
         }
-        if let Some(arg) = args.iter().find(|s| s.starts_with(&format!("{key}="))) {
-            return Ok(Some(arg.as_str()[key.len() + 1..].to_string()));
+        return Ok(Some(value.clone()));
+    }
+    if let Some(arg) = args.iter().find(|s| s.starts_with(&with_equals)) {
+        let value = arg.as_str()[key.len() + 1..].to_string();
+        // `--key=` and `--key=--value` must be rejected exactly like the spaced
+        // form instead of being taken as an empty or garbage value.
+        if value.is_empty() || value.starts_with("--") {
+            bail!("选项 {key} 缺少取值");
         }
+        return Ok(Some(value));
     }
     Ok(None)
 }
-fn has(args: &[String], key: &str) -> bool {
-    args.iter()
-        .any(|s| s.as_str() == key || s.starts_with(&format!("{key}=")))
+/// `--json` carries no value, so its duplicate check cannot go through `flag()`;
+/// count both spellings here so `--json --json` is rejected like any other.
+fn has_once(args: &[String], key: &str) -> Result<bool> {
+    let hits = option_hits(args, key);
+    if hits > 1 {
+        bail!("选项 {key} 重复指定");
+    }
+    Ok(hits == 1)
 }
 fn required(args: &[String], key: &str) -> Result<String> {
     flag(args, key)?.ok_or_else(|| anyhow!("缺少 {key}"))
 }
-/// Rejects unknown `--options` so a typo cannot be silently ignored.
-fn only_flags(args: &[String], allowed: &[&str]) -> Result<()> {
-    for arg in args {
+/// Rejects unknown `--options` and leftover positional tokens so a typo cannot be
+/// silently ignored. `valueless` lists the options of this command that never
+/// take a value (`--json` everywhere it appears), and it decides whether the
+/// token after an option is that option's value or a stray positional argument.
+fn only_flags(args: &[String], allowed: &[&str], valueless: &[&str]) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         if !arg.starts_with("--") {
-            continue;
+            bail!("未知参数 {arg}；用 --help 查看可用选项");
         }
         let key = arg.split('=').next().unwrap_or(arg.as_str());
         if !allowed.contains(&key) {
             bail!("未知选项 {key}；用 --help 查看可用选项");
+        }
+        if valueless.contains(&key) && arg.contains('=') {
+            bail!("选项 {key} 不接受取值");
+        }
+        i += 1;
+        // A bare `--key` owns the next token as its value; `--key=value` already
+        // carries it, and a valueless switch such as `--json` owns nothing.
+        if !arg.contains('=') && !valueless.contains(&key) {
+            if i < args.len() && !args[i].starts_with("--") {
+                i += 1;
+            }
         }
     }
     Ok(())
@@ -74,15 +117,27 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     Ok(())
 }
 fn data_root(args: &[String]) -> Result<PathBuf> {
-    let raw = required(args, "--data")?;
-    if raw.trim().is_empty() {
-        bail!("--data 需要非空目录");
-    }
-    let root = PathBuf::from(raw);
+    let root = match flag(args, "--data")? {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                bail!("--data 需要非空目录");
+            }
+            PathBuf::from(raw)
+        }
+        None => default_data_root()?,
+    };
     if root.exists() && !root.is_dir() {
         bail!("--data 指向的是文件，需要目录");
     }
     Ok(root)
+}
+/// `--data` wins; `KUAITE_DATA` is the fallback the desktop application already
+/// documents, so a missing flag must not be fatal when the variable is set.
+fn default_data_root() -> Result<PathBuf> {
+    match env::var_os("KUAITE_DATA") {
+        Some(value) if !value.to_string_lossy().trim().is_empty() => Ok(PathBuf::from(value)),
+        _ => bail!("缺少 --data（可改用环境变量 KUAITE_DATA 指定数据目录）"),
+    }
 }
 fn data_dir(args: &[String]) -> Result<PathBuf> {
     Ok(data_root(args)?.join("kuaitie.db"))
@@ -94,7 +149,7 @@ fn open_existing(args: &[String]) -> Result<Engine> {
     if !db.exists() {
         bail!("数据目录里没有 kuaitie.db：{}", db.display());
     }
-    Engine::open(&db)
+    Engine::open(&db).with_context(|| format!("无法打开数据库 {}", db.display()))
 }
 fn target_file(args: &[String], key: &str) -> Result<Option<PathBuf>> {
     match flag(args, key)? {
@@ -125,6 +180,41 @@ fn remove_fresh_db(db: &Path) {
         let _ = fs::remove_file(PathBuf::from(name));
     }
 }
+/// True only for the empty `attachments/` folder an earlier rejected `import`
+/// left behind. Such a leftover is not user data, so it must not keep the same
+/// target directory unusable forever.
+fn is_stale_empty_attachments(entry: &fs::DirEntry) -> bool {
+    if entry.file_name().to_str() != Some("attachments") {
+        return false;
+    }
+    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        return false;
+    }
+    match fs::read_dir(entry.path()) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => false,
+    }
+}
+/// Core's `export_sqlite` runs `VACUUM INTO <target>` directly, so a failure in
+/// the middle of the vacuum leaves a half-written file behind — and that file
+/// also trips the function's own "target exists" guard on the next attempt. The
+/// CLI therefore vacuums into a sibling temporary name and only renames it into
+/// place once the snapshot is complete. `with_extension` keeps the temporary
+/// file in the same directory, so the rename stays atomic.
+fn export_sqlite_atomic(engine: &Engine, target: &Path) -> Result<()> {
+    let temp = target.with_extension("kuaite-exporting");
+    let _ = fs::remove_file(&temp);
+    if let Err(err) = engine.export_sqlite(&temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(err).with_context(|| format!("无法导出到 {}", target.display()));
+    }
+    // `target` is a shared reference (`Copy`), so `display()` below still works.
+    if let Err(err) = fs::rename(&temp, target) {
+        let _ = fs::remove_file(&temp);
+        return Err(err).with_context(|| format!("无法重命名到 {}", target.display()));
+    }
+    Ok(())
+}
 fn main() {
     if let Err(e) = run() {
         eprintln!("错误: {e:#}");
@@ -150,10 +240,10 @@ fn run() -> Result<()> {
         println!("{}", usage());
         return Ok(());
     }
-    let json_out = has(tail, "--json");
+    let json_out = has_once(tail, "--json")?;
     match command.as_str() {
         "verify" => {
-            only_flags(tail, &["--backup", "--json"])?;
+            only_flags(tail, &["--backup", "--json"], &["--json"])?;
             let p = PathBuf::from(required(tail, "--backup")?);
             let start = Instant::now();
             let snap = kuaitie_core::read_legacy_backup(&p)
@@ -219,7 +309,7 @@ fn run() -> Result<()> {
             }
         }
         "import" => {
-            only_flags(tail, &["--backup", "--data", "--json"])?;
+            only_flags(tail, &["--backup", "--data", "--json"], &["--json"])?;
             let p = PathBuf::from(required(tail, "--backup")?);
             let root = data_root(tail)?;
             let db = root.join("kuaitie.db");
@@ -229,8 +319,17 @@ fn run() -> Result<()> {
                 }
             }
             if root.is_dir() {
-                let mut entries = fs::read_dir(&root)?;
-                if entries.next().is_some() {
+                // A previous rejected import can leave an empty `attachments/`
+                // behind; ignore exactly that leftover (and only while empty)
+                // so retrying into the same directory is not refused forever.
+                let mut others = 0usize;
+                for entry in fs::read_dir(&root)? {
+                    let entry = entry?;
+                    if !is_stale_empty_attachments(&entry) {
+                        others += 1;
+                    }
+                }
+                if others > 0 {
                     bail!(
                         "目标目录 {} 非空；请指定新的空目录，避免与现有文件混用",
                         root.display()
@@ -244,7 +343,7 @@ fn run() -> Result<()> {
                 Ok(e) => e,
                 Err(err) => {
                     remove_fresh_db(&db);
-                    return Err(err);
+                    return Err(err).with_context(|| format!("无法创建数据库 {}", db.display()));
                 }
             };
             let report = match e.import_file(&p).with_context(|| {
@@ -254,10 +353,16 @@ fn run() -> Result<()> {
                 Err(err) => {
                     drop(e);
                     remove_fresh_db(&db);
+                    // `import_file` creates `attachments/` before it validates
+                    // and stages blobs. `remove_dir` only removes it when it is
+                    // empty, so real attachment data is never deleted here — it
+                    // just stops a rejected import from making this directory
+                    // look permanently non-empty.
+                    let _ = fs::remove_dir(root.join("attachments"));
                     return Err(err);
                 }
             };
-            e.integrity_check()?;
+            e.integrity_check().with_context(|| format!("完整性检查失败 {}", db.display()))?;
             if json_out {
                 print_json(&serde_json::json!({
                     "ok": true,
@@ -284,7 +389,7 @@ fn run() -> Result<()> {
             }
         }
         "info" => {
-            only_flags(tail, &["--data", "--json"])?;
+            only_flags(tail, &["--data", "--json"], &["--json"])?;
             let e = open_existing(tail)?;
             e.integrity_check()?;
             let c: Counts = e.counts()?;
@@ -305,7 +410,8 @@ fn run() -> Result<()> {
             }
         }
         "search" => {
-            only_flags(tail, &["--data", "--query", "--tag", "--limit", "--json"])?;
+            let allowed = &["--data", "--query", "--tag", "--limit", "--json"];
+            only_flags(tail, allowed, &["--json"])?;
             let e = open_existing(tail)?;
             let q = flag(tail, "--query")?.unwrap_or_default();
             let tag = flag(tail, "--tag")?.unwrap_or_default();
@@ -345,7 +451,7 @@ fn run() -> Result<()> {
             }
         }
         "normalize" => {
-            only_flags(tail, &["--text", "--file"])?;
+            only_flags(tail, &["--text", "--file"], &[])?;
             let text = match (flag(tail, "--text")?, flag(tail, "--file")?) {
                 (Some(_), Some(_)) => bail!("--text 与 --file 只能选一个"),
                 (Some(t), None) => t,
@@ -357,7 +463,8 @@ fn run() -> Result<()> {
             print!("{}", normalize_capture(&text));
         }
         "export" => {
-            only_flags(tail, &["--data", "--json", "--sqlite"])?;
+            // Every export option takes a value, so none is valueless.
+            only_flags(tail, &["--data", "--json", "--sqlite"], &[])?;
             let json_target = target_file(tail, "--json")?;
             let sqlite_target = target_file(tail, "--sqlite")?;
             let e = open_existing(tail)?;
@@ -366,12 +473,13 @@ fn run() -> Result<()> {
                 (None, None) => bail!("需要 --json <文件> 或 --sqlite <文件>"),
                 (Some(target), None) => {
                     refuse_overwrite(&target)?;
-                    e.export_json(&target)?;
+                    e.export_json(&target)
+                        .with_context(|| format!("无法导出到 {}", target.display()))?;
                     println!("已导出 JSON 快照");
                 }
                 (None, Some(target)) => {
                     refuse_overwrite(&target)?;
-                    e.export_sqlite(&target)?;
+                    export_sqlite_atomic(&e, &target)?;
                     println!("已导出 SQLite 快照");
                 }
             }

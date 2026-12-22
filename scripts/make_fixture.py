@@ -31,6 +31,11 @@ from pathlib import Path
 FORMAT = "utools-collection-backup"
 FORMAT_VERSION = 1
 TAG_ICON = "tag.png"
+# KuaiTie's importer accepts tag names up to this many characters
+# (`MAX_TAG_NAME_CHARS` in crates/kuaitie-core/src/lib.rs); only the in-app
+# editor still limits new names to 60. Older real backups contain longer names,
+# so the fixture self-check must use the importer's limit, not the editor's.
+MAX_TAG_NAME_CHARS = 512
 
 
 def png(width, height, rgb):
@@ -235,7 +240,7 @@ def check(root, path, expect_rejected_duplicate):
     tag_codes, tag_names = set(), set()
     for tag in raw["tags"]:
         name = tag["name"]
-        if not name.strip() or len(name) > 60:
+        if not name.strip() or len(name) > MAX_TAG_NAME_CHARS:
             problems.append("标签名长度无效: " + repr(name))
         if tag["code"] in tag_codes:
             problems.append("重复标签代码: " + tag["code"])
@@ -317,9 +322,10 @@ def check(root, path, expect_rejected_duplicate):
                 problems.append("图片条目类型与附件不一致: " + ident)
         else:
             body = (item.get("content") or "").strip()
-            if not body:
-                problems.append("文本条目正文为空: " + ident)
-            elif body in bodies:
+            # Whitespace-only bodies are historical data core now keeps on
+            # purpose (see `whitespace_only_text_note_is_preserved_on_import`),
+            # and they never take part in the duplicate-body check.
+            if body and body in bodies:
                 duplicate_bodies += 1
             bodies.add(body)
 

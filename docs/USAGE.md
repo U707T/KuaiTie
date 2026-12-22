@@ -42,8 +42,8 @@ kuaitie-cli.exe export --data .\KuaiTieData --sqlite .\KuaiTie-export.sqlite
 
 选项写成 `--key value` 或 `--key=value` 等价；同一选项重复指定、未知选项、`--limit` 非正整数都会直接报错，而不是静默使用默认值。
 
-- `verify` 只读，不创建数据库；`import` 只接受「备忘快贴」的 uTools 备份格式 1，且只写入新的空目录（目标已有 `kuaitie.db` 或目录非空即拒绝）。KuaiTie 自己 `export --json` 生成的快照不能作为导入源。
-- `info` / `search` / `export` 要求数据目录里已有 `kuaitie.db`，不会新建空库；`export` 拒绝覆盖已存在的目标文件，`--json` 与 `--sqlite` 只能二选一。
+- `verify` 只读，不创建数据库；`import` 只接受「备忘快贴」的 uTools 备份格式 1，且只写入新的空目录（目标已有 `kuaitie.db` 或目录非空即拒绝；上次失败留下的空 `attachments/` 不算）。导入失败会删除本次创建的数据库文件和空 `attachments/`，同一目录可以直接重试。KuaiTie 自己 `export --json` 生成的快照不能作为导入源。
+- `info` / `search` / `export` 要求数据目录里已有 `kuaitie.db`，不会新建空库；`export` 拒绝覆盖已存在的目标文件，`--json` 与 `--sqlite` 只能二选一。两种导出都先写同目录的 `*.kuaite-exporting` 临时文件再改名，失败不会留下半成品。
 - 退出码：成功 `0`，任何错误 `1`；错误信息只写到 stderr，内容为本地路径与原因，不回显备份正文或附件字节。
 - SQLite 查阅库的正文在 `items`，标签关联在 `item_tags`，使用记录在 `usage_log`，附件元数据在 `attachments`；图片文件在数据目录的 `attachments/<摘要>`——本地新增的图片以 SHA-256 命名，从备份迁移来的图片沿用原备份的 MD5 摘要。
-- 数据目录也可用环境变量 `KUAITE_DATA` 指定；`--data` 优先。
+- 数据目录也可用环境变量 `KUAITE_DATA` 指定，**命令行与应用（`KuaiTie.exe`）都支持**；两者都是 `--data` 优先，未给 `--data` 时才读取 `KUAITE_DATA`。

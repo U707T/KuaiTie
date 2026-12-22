@@ -33,4 +33,3 @@ CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_log(use_at_ms DESC);
 CREATE TABLE IF NOT EXISTS tag_pins (tag_code TEXT PRIMARY KEY REFERENCES tags(code) ON DELETE CASCADE, item_ids TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS deleted_items (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS deleted_tags (id TEXT PRIMARY KEY);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(item_id UNINDEXED,content,remark,tokenize='unicode61 remove_diacritics 2');

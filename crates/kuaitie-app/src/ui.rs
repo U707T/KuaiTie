@@ -18,8 +18,8 @@ const TAG_SCROLL: &str = "kuaitie-tag-list";
 const SEARCH_ID: &str = "kuaite-search";
 const QUICK_SEARCH_ID: &str = "kuaite-quick-search";
 const QUICK_SCROLL: &str = "kuaite-quick-list";
-/// Minimum horizontal space for one compact quick-search row.
-const QUICK_WINDOW_WIDTH: f32 = 640.0;
+/// Tags shown by the collapsed quick palette (8 columns × 2 rows).
+const QUICK_VISIBLE_TILES: usize = 16;
 /// Decoded images above this pixel count are refused so a malformed backup
 /// cannot allocate gigabytes of RGBA memory.
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
@@ -70,15 +70,6 @@ enum Mode {
     All,
     Untagged,
     Tag,
-}
-impl Mode {
-    fn key(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Untagged => "empty",
-            Self::Tag => "tag",
-        }
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
@@ -140,14 +131,6 @@ struct ImageDraft {
     png: Vec<u8>,
     mime: &'static str,
     tex: std::cell::OnceCell<egui::TextureHandle>,
-}
-/// One visible row of the quick-search palette. `tags` is the original single
-/// badge: "图像" for images, the language display name for code, else none.
-struct QuickRow {
-    id: String,
-    badge: Option<String>,
-    tags: Vec<String>,
-    text: String,
 }
 impl ImageDraft {
     fn new(rgba: Vec<u8>, width: usize, height: usize, png: Vec<u8>, mime: &'static str) -> Self {
@@ -245,6 +228,10 @@ pub struct KuaiTie {
     tags: Vec<(Tag, i64)>,
     pins: HashMap<String, Vec<String>>,
     results: Vec<usize>,
+    /// `id -> position in items`, rebuilt whenever `items` changes. Filtering
+    /// runs on every keystroke, so recomputing it each time was wasted work on
+    /// a 16k library.
+    id_index: HashMap<String, usize>,
     untagged: usize,
     mode: Mode,
     tag_code: String,
@@ -315,6 +302,10 @@ pub struct KuaiTie {
     settings: Settings,
     storage_warning: Option<String>,
     capture_at: Option<Instant>,
+    /// Outcomes of a scheduled Ctrl+V injection. The keystroke is sent from a
+    /// detached thread after the window hides, so its result is collected on a
+    /// later frame and reported as a toast.
+    paste_reports: Vec<std::sync::mpsc::Receiver<bool>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -401,6 +392,7 @@ impl KuaiTie {
             tags: Vec::new(),
             pins: HashMap::new(),
             results: Vec::new(),
+            id_index: HashMap::new(),
             untagged: 0,
             mode: Mode::All,
             tag_code: String::new(),
@@ -459,6 +451,7 @@ impl KuaiTie {
             settings,
             storage_warning: None,
             capture_at: None,
+            paste_reports: Vec::new(),
         };
         let search_chord = app.settings.hotkey.clone();
         if let Err(e) = app.hotkey.register(0, &search_chord) {
@@ -493,12 +486,13 @@ impl KuaiTie {
             return;
         };
         let loaded = (|| -> Result<(Vec<ItemBrief>, usize, Vec<(Tag, i64)>, HashMap<String, Vec<String>>)> {
-            e.integrity_check()?;
+            // `integrity_check` walks the whole database and every attachment
+            // directory entry. It used to run here, i.e. after every save,
+            // delete, tag change and pin — hundreds of milliseconds of
+            // main-thread stall on a real 16k library. It now runs once at
+            // startup and after an import, where corruption can actually appear.
             let tags = e.tags_with_counts()?;
-            let mut pins = HashMap::new();
-            for (t, _) in &tags {
-                pins.insert(t.code.clone(), e.pin_ids(&t.code)?);
-            }
+            let pins = e.all_pins()?;
             // Metadata only: `briefs` selects no body column at all, so the
             // 16 MB of note text in a real library is never loaded here.
             let items = e.briefs()?;
@@ -508,6 +502,7 @@ impl KuaiTie {
         match loaded {
             Ok((items, untagged, tags, pins)) => {
                 self.items = items;
+                self.id_index.clear();
                 self.untagged = untagged;
                 self.tags = tags;
                 self.pins = pins;
@@ -538,14 +533,18 @@ impl KuaiTie {
             .map(|e| e.search_ids(&self.query, &tag, usize::MAX));
         let rows: Vec<usize> = match found {
             Some(Ok(ids)) => {
-                let positions: HashMap<&str, usize> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(n, i)| (i.id.as_str(), n))
-                    .collect();
+                // Rebuilt only when the metadata actually changed (refresh /
+                // sort); typing used to rebuild this 16k-entry map per keystroke.
+                if self.id_index.is_empty() && !self.items.is_empty() {
+                    self.id_index = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .map(|(n, i)| (i.id.clone(), n))
+                        .collect();
+                }
                 ids.iter()
-                    .filter_map(|id| positions.get(id.as_str()).copied())
+                    .filter_map(|id| self.id_index.get(id.as_str()).copied())
                     .collect()
             }
             Some(Err(err)) => {
@@ -560,6 +559,10 @@ impl KuaiTie {
         }
         let max = (self.results.len() + view::PAGE - 1) / view::PAGE;
         self.page = self.page.clamp(1, max.max(1));
+        // A filter change can leave the selection on a page that no longer
+        // exists (or never did), so re-anchor the page; `load_bodies` below
+        // then fills the new page's cache once.
+        let _ = self.follow_selected_page();
         self.load_bodies();
     }
     /// Same ordering the engine produces: most recently used (falling back to
@@ -571,6 +574,8 @@ impl KuaiTie {
                 .cmp(&a.last_used_ms.max(a.created_ms))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        // Positions changed, so the cached id -> index map is stale.
+        self.id_index.clear();
     }
     /// Load bodies for the first `view::QUICK_ROWS` matches, then build the
     /// rows. The rest of the library is never read: the palette only needs
@@ -673,14 +678,13 @@ impl KuaiTie {
         self.scroll_to_selected = false;
         self.scroll_reset = true;
     }
-    fn load_scroll_cleared(&mut self, _ctx: &egui::Context) {}
-
     fn set_query(&mut self, q: String) {
         self.query = q;
         self.selected = 0;
         self.page = 1;
-        self.batch = false;
-        self.batch_ids.clear();
+        // Do not leave batch mode here: this runs on every keystroke, so typing
+        // in the search box used to drop the whole multi-select silently.
+        // `set_mode` is where an explicit view change clears the selection.
         self.apply_filter();
     }
     /// Ensure the body cache holds the text for the rows that can be painted
@@ -734,10 +738,24 @@ impl KuaiTie {
             }
         }
     }
-    fn select(&mut self, i: usize) {
-        if i < self.results.len() {
-            self.selected = i;
+    /// Keep the page in sync with the selection.
+    ///
+    /// `selected` is an index into the whole result set while only one page is
+    /// painted. Arrow keys used to advance past the last visible card without
+    /// changing `page`, so the highlight vanished and the next Enter/Delete/
+    /// Ctrl+E acted on a note the user could not see. `copy()` and `save_form`
+    /// relocate the selection by id for the same reason.
+    /// Returns `true` when the page actually changed, so the caller can reload
+    /// the body cache for the new page.
+    fn follow_selected_page(&mut self) -> bool {
+        let page = self.selected / view::PAGE + 1;
+        if page != self.page {
+            self.page = page;
+            self.scroll_reset = true;
+            self.scroll_to_selected = true;
+            return true;
         }
+        false
     }
     fn load_textures(&mut self, ctx: &egui::Context) {
         let Some(e) = self.engine.as_ref() else {
@@ -758,12 +776,18 @@ impl KuaiTie {
             }
         }
         self.textures.retain(|k, _| needed.contains(k));
-        let live: HashSet<&str> = self
-            .results
-            .iter()
-            .filter_map(|slot| self.items.get(*slot))
-            .map(|i| i.id.as_str())
-            .collect();
+        // Only the rows that can be painted this frame can have a code galley;
+        // collecting every one of 16k result ids per frame was wasted work.
+        let mut live: HashSet<String> = HashSet::new();
+        if self.surface == Surface::Main {
+            let page_start = (self.page.saturating_sub(1)) * view::PAGE;
+            let page_end = (page_start + view::PAGE).min(self.results.len());
+            for idx in (page_start..page_end).chain(std::iter::once(self.selected)) {
+                if let Some(brief) = self.result_brief(idx) {
+                    live.insert(brief.id.clone());
+                }
+            }
+        }
         self.code_cache
             .retain(|k, _| live.contains(k.split(':').next().unwrap_or("")));
         if self.code_cache.len() > 128 {
@@ -811,7 +835,12 @@ impl KuaiTie {
         let current = self.selected_item().map(|i| i.id.clone());
         self.set_query(q);
         if let Some(id) = current {
-            self.selected = self.position_of(&id).unwrap_or(0);
+            if let Some(pos) = self.position_of(&id) {
+                self.selected = pos;
+                if self.follow_selected_page() {
+                    self.load_bodies();
+                }
+            }
         }
         if self.query.is_empty() {
             ctx.memory_mut(|m| {
@@ -860,6 +889,9 @@ impl KuaiTie {
                 self.apply_filter();
                 if let Some(pos) = self.position_of(&selected_id) {
                     self.selected = pos;
+                    if self.follow_selected_page() {
+                        self.load_bodies();
+                    }
                 }
                 // Auto-paste has to return focus to the previous application.
                 // Even if the user wants the library window to stay open after
@@ -877,11 +909,17 @@ impl KuaiTie {
                     // injecting Ctrl+V here would type into KuaiTie's own window.
                     // A detached thread waits for the OS to leave the hidden window
                     // and then sends the keystroke to whatever now has focus.
+                    //
+                    // The injection can legitimately fail (UIPI blocks input to an
+                    // elevated target, or the user keeps a modifier held), so report
+                    // it instead of pretending the paste happened.
+                    let (report_tx, report_rx) = std::sync::mpsc::channel();
+                    self.paste_reports.push(report_rx);
                     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
                     let delay = if focused { 170 } else { 80 };
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(delay));
-                        crate::platform::paste_foreground();
+                        let _ = report_tx.send(crate::platform::paste_foreground());
                     });
                 }
                 self.toast(
@@ -1069,9 +1107,19 @@ impl KuaiTie {
         let Some(e) = self.engine.as_ref() else {
             return;
         };
-        let ids = std::mem::take(&mut self.delete_ids);
+        // Clone instead of `take`: on failure the dialog stays open and must
+        // still know what to delete. Taking the ids turned a failed delete into
+        // a "将删除 0 条记录" dialog whose retry returned Ok(0) and reported
+        // success while nothing was deleted.
+        let ids = self.delete_ids.clone();
+        if ids.is_empty() {
+            self.dialog = None;
+            self.toast(ToastKind::Warning, "没有可删除的记录");
+            return;
+        }
         match e.delete_items(&ids) {
             Ok(_) => {
+                self.delete_ids.clear();
                 self.dialog = None;
                 self.batch = false;
                 self.batch_ids.clear();
@@ -1088,7 +1136,9 @@ impl KuaiTie {
         self.menu_tag = None;
     }
     fn delete_tag_submit(&mut self) {
-        let Some(code) = self.tag_edit.take() else {
+        // Read the code without consuming it; see `delete_selected` for why a
+        // failed operation must leave its target intact.
+        let Some(code) = self.tag_edit.clone() else {
             return;
         };
         let Some(e) = self.engine.as_ref() else {
@@ -1096,6 +1146,7 @@ impl KuaiTie {
         };
         match e.delete_tag(&code) {
             Ok(()) => {
+                self.tag_edit = None;
                 self.dialog = None;
                 if self.tag_code == code {
                     self.mode = Mode::All;
@@ -1135,6 +1186,10 @@ impl KuaiTie {
         let Some(e) = self.engine.as_ref() else {
             return;
         };
+        if self.batch_ids.is_empty() {
+            self.toast(ToastKind::Warning, "还没有勾选任何记录");
+            return;
+        }
         let mut ids: Vec<String> = self.batch_ids.iter().cloned().collect();
         ids.sort();
         let selected = self.batch_form.trim();
@@ -1191,12 +1246,21 @@ impl KuaiTie {
                 return;
             }
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.settings) {
-            let tmp = path.with_extension("saving");
-            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path))
-            {
-                self.storage_warning = Some(format!("设置未写入：{e}"));
+        let bytes = match serde_json::to_vec_pretty(&self.settings) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.storage_warning = Some(format!("设置序列化失败：{e}"));
+                return;
             }
+        };
+        let tmp = path.with_extension("saving");
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
+            // Written into a field nobody rendered, so a read-only data
+            // directory used to swallow every preference change silently.
+            let _ = std::fs::remove_file(&tmp);
+            self.storage_warning = Some(format!("设置未写入 {}：{e}", path.display()));
+        } else {
+            self.storage_warning = None;
         }
     }
     fn choose_file(&mut self, ctx: &egui::Context) {
@@ -1250,6 +1314,16 @@ impl KuaiTie {
         let Some(at) = self.capture_at else {
             return;
         };
+        // The dialog may have been cancelled (Esc, 取消, or another record
+        // opened) during the 220 ms wait. Finish the pending capture cleanly
+        // instead of grabbing the screen later and force-focusing the window
+        // back onto a form the user already closed.
+        if self.form.is_none() {
+            self.capture_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.request_repaint();
+            return;
+        }
         if Instant::now() < at {
             ctx.request_repaint_after(Duration::from_millis(40));
             return;
@@ -1318,6 +1392,13 @@ impl KuaiTie {
                 self.mode = Mode::All;
                 self.tag_code.clear();
                 self.query.clear();
+                // A replacement import is where corruption would surface, so it
+                // is one of the two places that still run the full check.
+                if let Some(e) = self.engine.as_ref() {
+                    if let Err(err) = e.integrity_check() {
+                        self.error("导入后校验失败", err);
+                    }
+                }
                 self.refresh();
                 self.import_report = Some(format!(
                     "已导入 {} 条记录、{} 个标签、{} 个附件。",
@@ -1335,6 +1416,24 @@ impl KuaiTie {
                 crate::platform::HotkeyAction::Add => self.on_add_hotkey(ctx),
             }
         }
+        // A failed injection must not look like a successful paste: the content
+        // is on the clipboard, but the target never received Ctrl+V.
+        let mut still_waiting = Vec::new();
+        for rx in std::mem::take(&mut self.paste_reports) {
+            match rx.try_recv() {
+                Ok(true) => {}
+                Ok(false) => self.toast(
+                    ToastKind::Warning,
+                    "内容已复制，但未能自动粘贴；请在目标窗口按 Ctrl+V（目标以管理员运行时会被系统拦截）",
+                ),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    still_waiting.push(rx);
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.paste_reports = still_waiting;
         let expired = self
             .toast
             .as_ref()
@@ -1419,8 +1518,20 @@ impl KuaiTie {
             self.leave_quick(ctx);
         }
         self.show_main_window(ctx);
-        let content = crate::platform::read_clipboard_text().unwrap_or_default();
+        // A copied log or JSON dump can be tens of megabytes; pushing all of it
+        // into a multi-line TextEdit makes every frame lay out that text and the
+        // window appears to hang. Prefill a bounded prefix instead.
+        let (content, clipped) = clip_clipboard_text(crate::platform::read_clipboard_text());
         self.open_new_with_content(content);
+        if clipped {
+            self.toast(
+                ToastKind::Warning,
+                format!(
+                    "剪贴板内容过长，只预填了前 {} 个字符",
+                    MAX_CLIPBOARD_PREFILL_CHARS
+                ),
+            );
+        }
         ctx.request_repaint();
     }
     /// Global "search" shortcut: toggle the floating tag-search overlay. It is
@@ -1439,12 +1550,19 @@ impl KuaiTie {
         ) {
             crate::hotkeys::SearchPress::HideQuick => self.hide_window(ctx),
             crate::hotkeys::SearchPress::ShowQuick => {
-                let query = crate::platform::read_clipboard_text()
-                    .unwrap_or_default()
-                    .replace(['\r', '\n'], " ");
+                // The palette is a single-line tag filter; a large clipboard
+                // would be rendered at 24 px every frame.
+                let (query, clipped) = clip_clipboard_text_at(
+                    crate::platform::read_clipboard_text(),
+                    MAX_CLIPBOARD_PREFILL_CHARS_SMALL,
+                );
+                let query = query.replace(['\r', '\n'], " ");
                 self.enter_quick(ctx);
                 self.quick_query = query;
                 self.quick_dirty = true;
+                if clipped {
+                    self.toast(ToastKind::Warning, "剪贴板内容过长，只预填了开头一段");
+                }
                 ctx.request_repaint();
             }
         }
@@ -1558,6 +1676,9 @@ impl KuaiTie {
         self.menu_note = None;
         self.menu_tag = None;
         self.main_menu_open = false;
+        // A maximized main window would keep the compact overlay full-screen;
+        // restore it before applying the 997×335 geometry.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         self.quick_query.clear();
         self.quick_selected = 0;
         self.quick_expanded = false;
@@ -1605,8 +1726,21 @@ impl KuaiTie {
         let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
         let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
         let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
-        let left = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft));
-        let right = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight));
+        // The palette's search box is a normal single-line editor: while it has
+        // focus, Left/Right belong to the text cursor, not to the tag grid.
+        // Consuming them unconditionally made it impossible to move the caret
+        // inside the typed query.
+        let editing = ctx.memory(|m| m.has_focus(egui::Id::new(QUICK_SEARCH_ID)));
+        let left = if editing {
+            false
+        } else {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft))
+        };
+        let right = if editing {
+            false
+        } else {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight))
+        };
         let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         if esc {
             if !self.quick_query.is_empty() {
@@ -1635,9 +1769,19 @@ impl KuaiTie {
             return;
         }
         let cols = 8usize;
+        // The collapsed palette paints at most 16 tiles and clamps the selection
+        // back to that range at the end of the frame, so moving past tile 16 did
+        // nothing visible ("按 ↓ 不动"). Treat the visible range as the bound
+        // and expand the palette when the keyboard walks past it.
+        let collapsed_limit = QUICK_VISIBLE_TILES.min(total);
         let mut selected = self.quick_selected;
         if down {
-            selected = (selected + cols).min(total - 1);
+            selected += cols;
+            if !self.quick_expanded && selected >= collapsed_limit {
+                self.quick_expanded = true;
+                self.apply_quick_size(ctx);
+            }
+            selected = selected.min(total - 1);
         } else if up {
             selected = selected.saturating_sub(cols);
         } else if right {
@@ -1734,6 +1878,13 @@ impl KuaiTie {
             self.menu_note = None;
             return;
         }
+        // The tag context menu had no Esc branch, so Esc fell through to
+        // `hide_window` and parked the app in the tray while the menu stayed
+        // open; showing the window again later re-drew it at a stale position.
+        if self.menu_tag.is_some() && esc {
+            self.menu_tag = None;
+            return;
+        }
         if esc && !typing {
             self.hide_window(ctx);
             return;
@@ -1755,10 +1906,16 @@ impl KuaiTie {
                     if self.selected + 1 < self.results.len() {
                         self.selected += 1;
                         self.scroll_to_selected = true;
+                        if self.follow_selected_page() {
+                            self.load_bodies();
+                        }
                     }
                 } else if up || left {
                     self.selected = self.selected.saturating_sub(1);
                     self.scroll_to_selected = true;
+                    if self.follow_selected_page() {
+                        self.load_bodies();
+                    }
                 }
                 if del_shortcut {
                     let id = match self.result_at(self.selected) {
@@ -1971,7 +2128,10 @@ impl KuaiTie {
             self.focus_search = false;
         }
         if search.changed() {
-            self.set_query(self.query.clone());
+            // `commit_search` keeps the previously selected note selected when it
+            // still matches; typing used to reset the selection to the first row
+            // on every keystroke because only `set_query` was wired up.
+            self.commit_search(ctx);
             self.main_menu_open = false;
         }
 
@@ -2161,6 +2321,9 @@ impl KuaiTie {
             self.set_mode(next, String::new());
         }
         if let Some((code, pos)) = secondary {
+            // Only one context menu may be open; the note menu used to stay
+            // visible underneath a tag menu opened later.
+            self.menu_note = None;
             self.menu_tag = Some((code, pos));
         }
 
@@ -2359,6 +2522,7 @@ impl KuaiTie {
         if let Some(idx) = secondary {
             self.selected = idx;
             if let Some(id) = self.result_at(idx).map(|item| item.id.clone()) {
+                self.menu_tag = None;
                 self.menu_note = Some((id, pointer.unwrap_or(egui::pos2(120.0, 120.0))));
             }
             self.main_menu_open = false;
@@ -2423,44 +2587,49 @@ impl KuaiTie {
         // as the main list (only the current page is resident). Rows outside
         // that page show their remark/id until the page changes; this avoids
         // reading every body of a 16k library while the checklist is open.
+        //
+        // The rows are virtualised with `show_rows` like the sidebar: building
+        // one Frame + checkbox + two labels for every result meant ~16k widget
+        // layouts per frame on a real library, which froze the checklist.
         let page_start = (self.page.saturating_sub(1)) * view::PAGE;
         let page_end = (page_start + view::PAGE).min(total);
-        let rows: Vec<(usize, ItemBrief, String)> = (0..total)
-            .filter_map(|idx| {
-                let brief = self
-                    .results
-                    .get(idx)
-                    .and_then(|slot| self.items.get(*slot))?;
-                let title = if brief.kind == "image" {
-                    if brief.remark.is_empty() {
-                        "（无备注图片）".to_string()
-                    } else {
-                        brief.remark.clone()
-                    }
-                } else if (page_start..page_end).contains(&idx) {
-                    let body = self.bodies.get(&brief.id).map(String::as_str).unwrap_or("");
-                    normalize_capture(&body.chars().take(180).collect::<String>())
-                } else {
-                    if brief.remark.is_empty() {
-                        "（正文按需载入）".to_string()
-                    } else {
-                        brief.remark.clone()
-                    }
-                };
-                Some((idx, brief.clone(), title))
-            })
+        let row_height = ui.spacing().interact_size.y.max(34.0) + 6.0;
+        // Snapshot the (small) per-row data the closure needs: `show_rows` takes
+        // `&mut Ui`, so borrowing `self` inside it while mutating `batch_ids` is
+        // not possible. Only ids/kind/remark are copied, never bodies.
+        let rows: Vec<(String, String, String)> = self
+            .results
+            .iter()
+            .filter_map(|slot| self.items.get(*slot))
+            .map(|b| (b.id.clone(), b.kind.clone(), b.remark.clone()))
             .collect();
-        let mut toggled: Option<(String, bool)> = None;
+        let bodies = &self.bodies;
         let batch_ids = &self.batch_ids;
+        let mut toggled: Option<(String, bool)> = None;
         ScrollArea::vertical()
             .id_salt(BATCH_SCROLL)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (idx, brief, title) in &rows {
-                    let mut on = batch_ids.contains(&brief.id);
+            .show_rows(ui, row_height, total, |ui, range| {
+                for idx in range {
+                    let Some((id, kind, remark)) = rows.get(idx) else {
+                        continue;
+                    };
+                    let title = if kind == "image" {
+                        if remark.is_empty() {
+                            "（无备注图片）".to_string()
+                        } else {
+                            remark.clone()
+                        }
+                    } else if (page_start..page_end).contains(&idx) {
+                        let body = bodies.get(id).map(String::as_str).unwrap_or("");
+                        normalize_capture(&body.chars().take(180).collect::<String>())
+                    } else if remark.is_empty() {
+                        "（正文按需载入）".to_string()
+                    } else {
+                        remark.clone()
+                    };
+                    let mut on = batch_ids.contains(id);
                     let title_text = title.replace('\n', "  ");
-                    let remark = brief.remark.clone();
-                    let kind = brief.kind.clone();
                     Frame::new()
                         .fill(p.card)
                         .corner_radius(CornerRadius::same(6))
@@ -2468,7 +2637,7 @@ impl KuaiTie {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut on, "").changed() {
-                                    toggled = Some((brief.id.clone(), on));
+                                    toggled = Some((id.clone(), on));
                                 }
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -2503,13 +2672,18 @@ impl KuaiTie {
         let cx = rect.center().x;
         let has = !self.results.is_empty() && self.view == ViewMode::Normal && !self.batch;
         let batch_enabled = self.batch || self.results.len() >= 2;
+        // The rail used to place its buttons at fixed offsets from the top, so
+        // shrinking the window (min inner height is 540) pushed 编辑/删除/批量
+        // below the clip rect where they were neither drawn nor clickable.
+        // Anchor the primary actions to the top and the rest to the bottom so
+        // every button stays reachable at every allowed height.
         let buttons = [
             ("send", rect.top() + 33.0, has, true),
             ("copy", rect.top() + 98.0, has, false),
-            ("add", rect.top() + 418.0, true, true),
-            ("edit", rect.top() + 483.0, has, false),
-            ("delete", rect.top() + 548.0, has, false),
-            ("batch", rect.top() + 613.0, batch_enabled, false),
+            ("add", rect.bottom() - 158.0, true, true),
+            ("edit", rect.bottom() - 93.0, has, false),
+            ("delete", rect.bottom() - 28.0, has, false),
+            ("batch", rect.top() + 163.0, batch_enabled, false),
         ];
         let mut action: Option<&'static str> = None;
         for (kind, cy, enabled, primary) in buttons {
@@ -2693,11 +2867,14 @@ impl KuaiTie {
             ViewMode::Import => {}
         }
     }
-    fn deleted_count(&self, _tag: bool) -> usize {
+    /// NOTE tombstones when `tags == false`, tag tombstones when `true`.
+    /// The old version ignored the flag and returned the sum, so both rows of
+    /// the panel always showed the same (wrong) number.
+    fn deleted_count(&self, tags: bool) -> usize {
         self.engine
             .as_ref()
-            .and_then(|e| e.snapshot().ok())
-            .map_or(0, |s| s.deleted_items.len() + s.deleted_tags.len())
+            .and_then(|e| e.tombstone_counts().ok())
+            .map_or(0, |(notes, tags_)| if tags { tags_ } else { notes })
     }
     fn modal_shell(
         ctx: &egui::Context,
@@ -2788,7 +2965,11 @@ impl KuaiTie {
                 .take(8)
                 .collect();
             if tag_resp.changed() {}
-            if tag_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let entered = tag_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            // A tag typed but not confirmed with Enter used to evaporate when the
+            // user clicked Save instead. Commit it on save exactly like Enter
+            // does, so "type a label, then save" works as expected.
+            if entered || (save && !form.tag_query.trim().is_empty()) {
                 let new = form.tag_query.trim().to_string();
                 if !new.is_empty()
                     && !form
@@ -2804,7 +2985,9 @@ impl KuaiTie {
                         create_tag = Some(new);
                     }
                     form.tag_query.clear();
-                    tag_resp.request_focus();
+                    if entered {
+                        tag_resp.request_focus();
+                    }
                 }
             }
             if !filter.is_empty() && !candidates.is_empty() {
@@ -2819,6 +3002,12 @@ impl KuaiTie {
             }
             ui.add_space(26.0);
             let content_id = egui::Id::new(("kuaite-edit-content", form_key));
+            // The save chord belongs to the whole dialog. It used to be checked
+            // inside the text branch only, so Ctrl+S did nothing while an image
+            // record was open even though the button promised "保存 Ctrl+S".
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+                save = true;
+            }
             if let Some(image) = &form.image {
                 ui.label(
                     RichText::new(format!(
@@ -2871,10 +3060,6 @@ impl KuaiTie {
                     form.focus_pending = false;
                 }
                 if out.response.changed() {}
-                // Preserve the original single-Ctrl+S save key even while typing.
-                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
-                    save = true;
-                }
                 if out.response.has_focus()
                     && ctx
                         .input(|i| i.key_pressed(Key::Tab) && !i.modifiers.ctrl && !i.modifiers.alt)
@@ -3019,6 +3204,7 @@ impl KuaiTie {
             self.capture(ctx);
         }
         if cancel && self.dialog == Some(Dialog::Note) {
+            self.capture_at = None;
             self.dialog = None;
             self.form = None;
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
@@ -3153,9 +3339,10 @@ impl KuaiTie {
                 self.toast(ToastKind::Success, format!("快捷键已更新为 {label}"));
             }
             Err(e) => {
-                if e.to_string().contains("已恢复原热键") {
-                    self.hotkey_saved[slot] = true;
-                }
+                // Only the rollback case keeps a working chord. Any other error
+                // means this slot may now have no registered hotkey at all, yet
+                // the row kept showing "● 已生效" because the flag remained true.
+                self.hotkey_saved[slot] = e.to_string().contains("已恢复原热键");
                 self.hotkey_message = Some(format!("{e}"));
                 self.toast(ToastKind::Warning, format!("{e}"));
             }
@@ -3480,6 +3667,12 @@ impl KuaiTie {
                                     if value != current {
                                         self.preferred_theme = value;
                                         self.settings.dark = value;
+                                        // Force the next frame to re-evaluate the
+                                        // system theme when switching back to
+                                        // "follow system" (value == None).
+                                        if value.is_none() {
+                                            self.last_theme = None;
+                                        }
                                         self.save_settings();
                                     }
                                 }
@@ -3493,6 +3686,13 @@ impl KuaiTie {
                                         .size(12.0)
                                         .color(p.muted),
                                 );
+                                if let Some(warning) = self.storage_warning.clone() {
+                                    ui.label(
+                                        RichText::new(format!("设置未能保存：{warning}"))
+                                            .size(12.0)
+                                            .color(view::ERROR),
+                                    );
+                                }
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let data_button = |ui: &mut Ui, label: &str| -> bool {
@@ -3637,6 +3837,7 @@ impl KuaiTie {
                 self.hotkey_capture = None;
                 self.dialog = None;
                 if kind == Dialog::Note {
+                    self.capture_at = None;
                     self.form = None;
                     ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
                 }
@@ -4025,7 +4226,7 @@ impl KuaiTie {
         let shown = if self.quick_expanded {
             total
         } else {
-            total.min(16)
+            total.min(QUICK_VISIBLE_TILES)
         };
         let rows = shown.div_ceil(8);
         let selected = self.quick_selected;
@@ -4570,6 +4771,29 @@ fn default_data_root() -> PathBuf {
             .join(".kuaite-data")
     }
 }
+
+/// Clipboard text is prefilled into the note editor; a huge clipboard (a copied
+/// log, a JSON dump) would otherwise be laid out by egui on every frame.
+const MAX_CLIPBOARD_PREFILL_CHARS: usize = 20_000;
+/// The quick palette is a single-line filter, so it takes a much shorter prefix.
+const MAX_CLIPBOARD_PREFILL_CHARS_SMALL: usize = 200;
+
+fn clip_clipboard_text(text: Option<String>) -> (String, bool) {
+    clip_clipboard_text_at(text, MAX_CLIPBOARD_PREFILL_CHARS)
+}
+
+/// Truncate on a char boundary so multi-byte text is never split. Returns the
+/// text and whether it had to be shortened.
+fn clip_clipboard_text_at(text: Option<String>, limit: usize) -> (String, bool) {
+    let Some(text) = text else {
+        return (String::new(), false);
+    };
+    if text.chars().count() <= limit {
+        return (text, false);
+    }
+    (text.chars().take(limit).collect(), true)
+}
+
 impl eframe::App for KuaiTie {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let c = view::palette(self.dark).bg;
@@ -4601,6 +4825,11 @@ impl eframe::App for KuaiTie {
         }
         if let Some(dark) = self.preferred_theme {
             self.dark = dark;
+            // Keep the cached "system theme" in step with the explicit choice.
+            // Otherwise switching light → follow-system while the system is
+            // dark matched the stale cache, skipped the update, and left the
+            // window light until the next restart.
+            self.last_theme = Some(dark);
         }
         if self.applied_theme != Some(self.dark) {
             view::theme(ctx, self.dark);
@@ -4625,7 +4854,6 @@ impl eframe::App for KuaiTie {
                 let _ = f.write_all(line.as_bytes());
             }
         }
-        self.load_scroll_cleared(ctx);
         self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.poll_capture(ctx);
@@ -4797,6 +5025,10 @@ impl eframe::App for KuaiTie {
         self.overlays(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Drop the published HWND: the hotkey and tray threads outlive this
+        // call briefly, and a recycled handle would target another window.
+        #[cfg(windows)]
+        crate::platform::window::clear_main();
         self.save_settings();
     }
 }

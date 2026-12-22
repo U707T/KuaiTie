@@ -52,7 +52,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
@@ -67,15 +67,23 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Format Rust sources on runner
+      # Formatting is a gate, not a rewrite: a clean workspace must already be
+      # rustfmt-clean. Only the failing path reformats (to produce a patch
+      # artifact) and it always fails the step, so later steps never build a
+      # silently modified tree.
+      - name: Format check (rustfmt, read-only)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo fmt --all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path .ci-artifacts | Out-Null
-          git diff -- '*.rs' | Set-Content -Path .ci-artifacts/rustfmt.patch -Encoding utf8
-          git diff --stat -- '*.rs'
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) {
+            cargo fmt --all
+            New-Item -ItemType Directory -Force -Path .ci-artifacts | Out-Null
+            git diff -- '*.rs' | Set-Content -Path .ci-artifacts/rustfmt.patch -Encoding utf8
+            git diff --stat -- '*.rs'
+            throw 'cargo fmt --all --check 失败：请应用 rustfmt-patch 制品中的改动后重新提交'
+          }
+          Write-Host 'rustfmt: tracked sources are already formatted'
 
       - name: Save formatting patch for local review
         if: always()
@@ -86,8 +94,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Lint
+      - name: Lint workspace
         run: cargo clippy --locked --workspace --all-targets -- -D clippy::correctness
+
+      # `tests/ui_smoke.rs` declares `required-features = ["logic"]`, so the
+      # workspace-wide clippy run silently skips it. `--features` cannot be used
+      # against a virtual workspace manifest, so lint the app target directly.
+      - name: Lint app UI tests (`ui_smoke` requires the `logic` feature)
+        run: cargo clippy --locked -p kuaitie-app --all-targets --features logic -- -D clippy::correctness
 
       - name: Core tests (import, search, tags, pins, images, normalizer)
         run: cargo test --locked -p kuaitie-core --all-targets
@@ -108,6 +122,7 @@ jobs:
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $cli = (Resolve-Path '.\target\release\kuaitie-cli.exe').Path
           New-Item -ItemType Directory -Force -Path .ci-fixture | Out-Null
+          New-Item -ItemType Directory -Force -Path .ci-artifacts | Out-Null
 
           python --version
           python scripts/make_fixture.py .ci-fixture/backup
@@ -118,13 +133,25 @@ jobs:
             & $cli @CliArgs
             if ($LASTEXITCODE -ne 0) { throw ("kuaitie-cli " + ($CliArgs -join ' ') + " failed: " + $LASTEXITCODE) }
           }
+          # Errors must go to stderr only: capture the two streams separately
+          # instead of merging them with 2>&1, which cannot tell them apart.
           function Expect-Refusal {
             param([string[]]$CliArgs, [string]$Pattern)
-            $output = (& $cli @CliArgs 2>&1 | Out-String)
+            $outFile = '.ci-artifacts/refuse-out.txt'
+            $errFile = '.ci-artifacts/refuse-err.txt'
+            Remove-Item $outFile,$errFile -Force -ErrorAction SilentlyContinue
+            & $cli @CliArgs 1>$outFile 2>$errFile
             $code = $LASTEXITCODE
+            $outText = [string](Get-Content $outFile -Raw -ErrorAction SilentlyContinue)
+            $errText = [string](Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
             if ($code -eq 0) { throw ("expected a non-zero exit: " + ($CliArgs -join ' ')) }
-            if ($output -notmatch $Pattern) { throw ("expected '" + $Pattern + "' but got: " + $output.Trim()) }
-            Write-Host ("refused as expected: " + $output.Trim())
+            if (-not [string]::IsNullOrWhiteSpace($outText)) {
+              throw ("expected empty stdout for a refusal but got: " + $outText.Trim())
+            }
+            if ($errText -notmatch $Pattern) {
+              throw ("expected stderr to match '" + $Pattern + "' but got: " + $errText.Trim())
+            }
+            Write-Host ("refused on stderr as expected: " + $errText.Trim())
           }
 
           # Read-only verification of the valid fixture.
@@ -149,6 +176,20 @@ jobs:
           # The negative fixture carries a duplicated body and must be rejected.
           Expect-Refusal @('verify', '--backup', '.ci-fixture/backup/backup-duplicate.json') '重复正文'
           Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup-duplicate.json', '--data', '.ci-fixture/data-duplicate') '重复正文'
+          # A rejected import must clean up after itself: the same directory has
+          # to work on retry instead of being refused as "non-empty" forever.
+          if (Test-Path '.ci-fixture/data-duplicate/kuaitie.db') { throw 'failed import left its database behind' }
+          Invoke-Cli @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/data-duplicate', '--json')
+          $retried = (& $cli info --data .ci-fixture/data-duplicate --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'info after retried import failed' }
+          if ($retried.items -ne 8) { throw "unexpected item count after retried import: $($retried.items)" }
+          # An *empty* `attachments/` left by an interrupted import is ignored,
+          # but a non-empty one still counts as user data and refuses.
+          New-Item -ItemType Directory -Force -Path .ci-fixture/leftover-empty/attachments | Out-Null
+          Invoke-Cli @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/leftover-empty', '--json')
+          New-Item -ItemType Directory -Force -Path .ci-fixture/leftover-full/attachments | Out-Null
+          Set-Content -Path .ci-fixture/leftover-full/attachments/stray.bin -Value 'not an attachment'
+          Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/leftover-full') '非空'
 
           # Both option spellings must behave identically.
           $equals = (& $cli info "--data=.ci-fixture/data" --json | ConvertFrom-Json)
@@ -158,15 +199,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'search failed' }
           if (-not $duplicated) { throw 'search found no fixture item' }
           $untagged = (& $cli search --data .ci-fixture/data --tag empty --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'search --tag empty failed' }
           if (-not $untagged) { throw 'no untagged fixture item found' }
 
           # Bad input must be refused with a usable message, not a silent default.
           Expect-Refusal @('search', '--data', '.ci-fixture/data', '--limit', 'abc') '正整数'
           Expect-Refusal @('search', '--data', '.ci-fixture/data', '--limit', '0') '大于 0'
           Expect-Refusal @('info', '--data', '.ci-fixture/data', '--unknown') '未知选项'
+          # A leftover positional token must be rejected, not silently ignored.
+          Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup.json', '--data', '.ci-fixture/data-positional', '--json', 'report.json') '未知参数 report.json'
+          # `--data=` is equivalent to an empty value and must not be accepted.
+          Expect-Refusal @('info', '--data=') '缺少取值'
+          Expect-Refusal @('info', '--data', '.ci-fixture/data', '--data', '.ci-fixture/data') '重复指定'
+          Expect-Refusal @('info', '--data', '.ci-fixture/data', '--json', '--json') '重复指定'
           Expect-Refusal @('import', '--backup', '.ci-fixture/backup/backup.json') '缺少'
           Expect-Refusal @('info', '--data', '.ci-fixture/absent') '没有 kuaitie.db'
           if (Test-Path .ci-fixture/absent) { throw 'info created a database for a missing data directory' }
+          # KUAITE_DATA is a documented fallback when --data is omitted.
+          $env:KUAITE_DATA = (Resolve-Path .ci-fixture/data).Path
+          $envInfo = (& $cli info --json | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'info via KUAITE_DATA failed' }
+          if ($envInfo.items -ne 8) { throw "unexpected item count via KUAITE_DATA: $($envInfo.items)" }
+          Remove-Item Env:\KUAITE_DATA
+          Expect-Refusal @('info') '缺少 --data'
 
           # Exports are atomic but never overwrite an existing file.
           Invoke-Cli @('export', '--data', '.ci-fixture/data', '--json', '.ci-fixture/export.json')
@@ -175,6 +230,8 @@ jobs:
           if (@($snapshot.items).Count -ne 8) { throw 'JSON export lost items' }
           Invoke-Cli @('export', '--data', '.ci-fixture/data', '--sqlite', '.ci-fixture/export.sqlite')
           Expect-Refusal @('export', '--data', '.ci-fixture/data', '--sqlite', '.ci-fixture/export.sqlite') '已存在'
+          # The SQLite export must not leave its staging file behind.
+          if (Test-Path '.ci-fixture/export.kuaite-exporting') { throw 'export left a staging file behind' }
           Expect-Refusal @('export', '--data', '.ci-fixture/data', '--json', '.ci-fixture/x.json', '--sqlite', '.ci-fixture/y.sqlite') '只能选一个'
           if (Test-Path .ci-fixture/x.json) { throw 'refused export still wrote a file' }
 
@@ -210,7 +267,16 @@ jobs:
           $junk = @(Get-ChildItem $bundle -Recurse -File | Where-Object { $_.Extension -in '.rs', '.js', '.json', '.toml', '.db', '.log', '.pdb' })
           if ($junk.Count -gt 0) { throw "bundle contains non-runtime files: $(($junk | ForEach-Object Name) -join ', ')" }
           Compress-Archive -Path $bundle -DestinationPath dist/KuaiTie-windows-x64.zip -CompressionLevel Optimal
-          Get-FileHash dist/KuaiTie-windows-x64.zip -Algorithm SHA256 | Format-List | Out-File dist/SHA256SUMS.txt -Encoding ascii
+          # Standard `sha256sum` layout: lowercase hex, two spaces, bare file name.
+          $zipHash = (Get-FileHash dist/KuaiTie-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          $lines = @(
+            ("{0}  {1}" -f $zipHash, 'KuaiTie-windows-x64.zip')
+          )
+          foreach ($f in @('KuaiTie.exe', 'kuaitie-cli.exe')) {
+            $h = Get-FileHash (Join-Path $bundle $f) -Algorithm SHA256
+            $lines += ("{0}  {1}" -f $h.Hash.ToLower(), $f)
+          }
+          Set-Content -Path dist/SHA256SUMS.txt -Value $lines -Encoding ascii
           Get-ChildItem $bundle,dist | Select-Object FullName,Length
 
       - uses: actions/upload-artifact@v4
@@ -223,7 +289,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: KuaiTie-windows-x64
-          path: dist/
+          # Upload the two deliverables only; `dist/` would also pull in the
+          # expanded bundle directory and double the artifact size.
+          path: |
+            dist/KuaiTie-windows-x64.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 

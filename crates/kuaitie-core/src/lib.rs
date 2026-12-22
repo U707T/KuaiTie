@@ -18,7 +18,8 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "rusqlite")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const SCHEMA_VERSION: i64 = 2;
+/// v3 drops the write-only `fts_items` table (see `migrate`).
+pub const SCHEMA_VERSION: i64 = 3;
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// Import-time bound for a legacy label; the editor still caps new ones at 60.
 pub const MAX_TAG_NAME_CHARS: usize = 512;
@@ -27,13 +28,19 @@ pub const MAX_TAG_NAME_CHARS: usize = 512;
 /// different, read-only document.
 const BACKUP_FORMAT: &str = "utools-collection-backup";
 const BACKUP_VERSION: i64 = 1;
-/// SQLite's one-argument `trim()` strips spaces only, while Rust's `str::trim`
-/// strips every whitespace character. Name the character set explicitly so the
-/// duplicate check sees the same text on both sides.
+/// The duplicate check compares a Rust-trimmed probe against stored text, so the
+/// SQL side has to strip exactly the characters `str::trim` strips: the Unicode
+/// `White_Space` set. Listing only the six ASCII blanks let `"abc\u{3000}"` and
+/// `"abc"` coexist as two visually identical notes, which the original plugin
+/// (a plain `trim()`) would have rejected.
 #[cfg(feature = "rusqlite")]
-const SQL_TRIM_SET: &str = "' ' || char(9) || char(10) || char(11) || char(12) || char(13)";
+const SQL_TRIM_SET: &str = "\
+    char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||\
+    char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||\
+    char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||\
+    char(8239)||char(8287)||char(12288)";
 #[cfg(feature = "rusqlite")]
-const WIPE_TABLES: [&str; 9] = [
+const WIPE_TABLES: [&str; 8] = [
     "item_tags",
     "tag_pins",
     "usage_log",
@@ -42,7 +49,6 @@ const WIPE_TABLES: [&str; 9] = [
     "tags",
     "attachments",
     "items",
-    "fts_items",
 ];
 
 pub fn now_ms_public() -> i64 {
@@ -138,9 +144,12 @@ fn is_h_space(c: char) -> bool {
             ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
     )
 }
-/// The `String.prototype.trim` character set: Unicode White_Space plus U+FEFF.
+/// The `String.prototype.trim` character set: Unicode White_Space plus U+FEFF,
+/// but *not* U+0085 (NEL): Rust's `char::is_whitespace` counts it, ECMAScript's
+/// `trim()` does not, so using it directly would strip text the original plugin
+/// kept.
 fn is_js_space(c: char) -> bool {
-    c.is_whitespace() || c == '\u{feff}'
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// Splits text into (line body, line terminator) pairs using the same line
@@ -486,6 +495,11 @@ fn image_inside(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         bail!("附件路径越过备份目录");
     }
+    // A colon inside a component is an NTFS alternate data stream on Windows,
+    // so `a.png:hidden` would read bytes that are not the visible file.
+    if relative.contains(':') {
+        bail!("附件路径包含非法字符");
+    }
     let file = root.join(relative_path);
     let canonical = file
         .canonicalize()
@@ -569,12 +583,19 @@ fn tombstone_ids(list: Option<Vec<RawDeletedDoc>>) -> Vec<String> {
 }
 #[cfg(feature = "rusqlite")]
 fn bump_rev(rev: &str) -> String {
+    // The revision doubles as the UI's syntax-highlight cache key, so it must
+    // change on every edit. Splitting off the old suffix gave the same string
+    // for the second and every later edit ("1-x+local" forever), which left the
+    // card rendering a stale galley.
     let base = rev.split('+').next().unwrap_or("");
-    if base.is_empty() {
-        "1-local".to_string()
-    } else {
-        format!("{base}+local")
-    }
+    let base = if base.is_empty() { "1" } else { base };
+    let counter = rev
+        .rsplit('+')
+        .next()
+        .and_then(|suffix| suffix.strip_prefix("local."))
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    format!("{base}+local.{}", counter + 1)
 }
 
 /// Imports the KuaiTie-readable backup, validating references and attachment
@@ -665,6 +686,18 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
                 bail!("图片附件 SHA-256 不一致");
             }
         }
+        // The declared MIME is not enough: a backup could label arbitrary bytes
+        // as PNG, they would be registered as an attachment, and the image card
+        // would then fail to decode for good. Require the same magic bytes the
+        // local "add image" path already requires.
+        let magic_ok = if mime == "image/png" {
+            data.starts_with(b"\x89PNG\r\n\x1a\n")
+        } else {
+            data.starts_with(&[0xff, 0xd8, 0xff])
+        };
+        if !magic_ok {
+            bail!("图片附件数据不是有效的 {} 文件", mime);
+        }
         match known.get(&digest) {
             Some((known_mime, known_len)) => {
                 if *known_mime != mime || *known_len != data.len() as u64 {
@@ -713,7 +746,15 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
         }
         let remark = i.remark.unwrap_or_default().trim().to_string();
         let content = i.content.unwrap_or_default();
-        if i.kind.as_deref() == Some("image") {
+        // An unknown `type` used to fall through to the text branch, which then
+        // silently dropped the attachment reference and kept an empty note
+        // nobody could find. Refuse it instead of losing data quietly.
+        let kind = match i.kind.as_deref() {
+            None | Some("") | Some("text") => "text",
+            Some("image") => "image",
+            Some(other) => bail!("未知条目类型 {other}"),
+        };
+        if kind == "image" {
             let reference = i.image.ok_or_else(|| anyhow!("图片条目缺少附件引用"))?;
             let digest = alias
                 .get(&reference.digest)
@@ -751,7 +792,14 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
             // many such notes legitimately share the empty body.
             let body = content.trim();
             if !body.is_empty() && !bodies.insert(body.to_string()) {
-                bail!("备份中有重复正文：{}", i.id);
+                // Keep refusing the whole backup (the original plugin's capture
+                // path deduplicated too, and `verify` must agree with `import`),
+                // but say which record collided so the user can fix the source
+                // JSON instead of facing an opaque refusal.
+                bail!(
+                    "备份中有重复正文：条目 {} 与前面某条记录的正文相同；请在源备份中区分这两条记录后重试",
+                    i.id
+                );
             }
             items.push(Item {
                 id: i.id,
@@ -802,7 +850,18 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     }
 
     let deleted_items = tombstone_ids(raw.deleted.items);
-    let deleted_tags = tombstone_ids(raw.deleted.tags);
+    // The backup stores a tag tombstone under its uTools document id
+    // (`//feature/collection/<md5>`), while a live tag is keyed by the bare
+    // md5. Normalise so the conflict check below can actually match, and so
+    // the table holds one shape instead of two.
+    let deleted_tags: Vec<String> = tombstone_ids(raw.deleted.tags)
+        .into_iter()
+        .map(|id| {
+            id.strip_prefix("//feature/collection/")
+                .map(str::to_string)
+                .unwrap_or(id)
+        })
+        .collect();
     // A record that is both alive and tombstoned cannot be imported faithfully:
     // keeping it would leak a deleted note into the list, dropping it would lose
     // data silently, so the backup is refused instead.
@@ -867,13 +926,37 @@ impl<'a> Tx<'a> {
         })
     }
     fn commit(mut self) -> Result<()> {
-        self.done = true;
-        if self.top_level {
-            self.conn.execute_batch("COMMIT")?;
+        // Run the actual COMMIT first: SQLite keeps the transaction open when
+        // COMMIT fails (busy writer, disk full, deferred foreign key), so the
+        // flag must only claim "finished" after the statement succeeded.
+        // Otherwise `Drop` skips the ROLLBACK and every later write degrades to
+        // a SAVEPOINT inside a transaction that is never committed: the UI
+        // reports success while the process exits and the rows vanish.
+        let result = if self.top_level {
+            self.conn.execute_batch("COMMIT")
         } else {
-            self.conn.execute_batch(&format!("RELEASE {}", self.name))?;
+            self.conn.execute_batch(&format!("RELEASE {}", self.name))
+        };
+        match result {
+            Ok(()) => {
+                self.done = true;
+                Ok(())
+            }
+            Err(err) => {
+                // Leave `done` false so Drop performs the rollback, and make it
+                // explicit here as well in case the caller keeps the
+                // connection: a half-finished transaction must not survive.
+                if self.top_level {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                } else {
+                    let _ = self
+                        .conn
+                        .execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name));
+                }
+                self.done = true;
+                Err(err.into())
+            }
         }
-        Ok(())
     }
     fn connection(&self) -> &'a Connection {
         self.conn
@@ -936,10 +1019,6 @@ fn write_snapshot(conn: &Connection, snap: &Snapshot) -> Result<()> {
                 params![i.id, tag, rank as i64],
             )?;
         }
-        conn.execute(
-            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
-            params![i.id, i.content, i.remark],
-        )?;
     }
     for u in &snap.usage {
         conn.execute(
@@ -957,6 +1036,18 @@ fn write_snapshot(conn: &Connection, snap: &Snapshot) -> Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)",
             params![d],
+        )?;
+    }
+    // WIPE_TABLES clears `tag_pins`, so a snapshot that carries pins has to
+    // write them back. Without this, the rollback path used when publishing
+    // attachments fails reported "回滚成功" while silently dropping every pin.
+    for p in &snap.pins {
+        if p.item_ids.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO tag_pins(tag_code,item_ids) VALUES(?,?)",
+            params![p.tag_code, p.item_ids.join("\u{1f}")],
         )?;
     }
     Ok(())
@@ -1122,7 +1213,21 @@ impl Engine {
         if self.items_digest_is_not_null()? {
             self.rebuild_items_nullable()?;
         }
+        // v2 kept an FTS5 table that was written on every mutation but never
+        // queried: it duplicated every note body on disk for no benefit.
+        self.drop_dead_fts()?;
         self.set_version()?;
+        Ok(())
+    }
+    fn drop_dead_fts(&self) -> Result<()> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fts_items'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists != 0 {
+            self.conn.execute_batch("DROP TABLE fts_items")?;
+        }
         Ok(())
     }
     fn set_version(&self) -> Result<()> {
@@ -1207,6 +1312,36 @@ impl Engine {
         if broken != 0 {
             bail!("数据库外键校验失败");
         }
+        // The database alone cannot tell that a blob file was deleted or left
+        // half-published by an interrupted import; the UI only found out when
+        // the user opened that card. Listing the digests costs one directory
+        // read, not a full blob read.
+        let dir = self.root.join("attachments");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let present: HashSet<String> = entries
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            let mut missing: Vec<String> = Vec::new();
+            let mut stmt = self.conn.prepare("SELECT digest FROM attachments")?;
+            let digests = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for digest in digests {
+                let digest = digest?;
+                if !present.contains(&digest) {
+                    missing.push(digest);
+                }
+            }
+            if !missing.is_empty() {
+                missing.sort();
+                let shown = missing.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+                bail!(
+                    "发现 {} 个附件文件缺失（{}…），可用同一份备份重新导入修复",
+                    missing.len(),
+                    shown
+                );
+            }
+        }
         Ok(())
     }
     pub fn counts(&self) -> Result<Counts> {
@@ -1230,12 +1365,32 @@ impl Engine {
     fn num(&self, sql: &str) -> Result<i64> {
         Ok(self.conn.query_row(sql, [], |r| r.get(0))?)
     }
+    /// Tombstone totals as `(notes, tags)`. Counting with `COUNT(*)` avoids
+    /// the full `snapshot()` that the deleted-items panel used to run twice
+    /// per frame (it materialised every body, tag and attachment row).
+    pub fn tombstone_counts(&self) -> Result<(usize, usize)> {
+        Ok((
+            self.num("SELECT COUNT(*) FROM deleted_items")? as usize,
+            self.num("SELECT COUNT(*) FROM deleted_tags")? as usize,
+        ))
+    }
     fn attachment_file(&self, digest: &str) -> PathBuf {
         self.root.join("attachments").join(digest)
     }
     fn attachment_exists(&self, digest: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM attachments WHERE digest=?)",
+            params![digest],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+    /// Whether a *note* already shows this image. Checking `attachments` alone
+    /// was wrong: the importer deliberately keeps blobs that no note references
+    /// and warns about them, so afterwards "相同图片记录已存在！" fired for an
+    /// image the user could not find anywhere in the list.
+    fn image_is_used(&self, digest: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE image_digest=?)",
             params![digest],
             |r| r.get::<_, bool>(0),
         )?)
@@ -1274,26 +1429,38 @@ impl Engine {
         fs::create_dir_all(&dir)?;
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut published: Vec<PathBuf> = Vec::new();
-        for a in &snapshot.attachments {
-            let source = files
-                .get(&a.digest)
-                .ok_or_else(|| anyhow!("缺少附件字节"))?;
-            let bytes =
-                fs::read(source).with_context(|| format!("无法读取附件 {}", source.display()))?;
-            if bytes.len() as u64 != a.bytes || sha256(&bytes) != a.sha256 {
-                bail!("导入过程中附件校验失败");
-            }
-            let dest = self.attachment_file(&a.digest);
-            if dest.exists() {
-                let existing = fs::read(&dest)?;
-                if sha256(&existing) != a.sha256 {
-                    bail!("已有附件与备份摘要不一致，停止导入并保留原数据");
+        // Staging runs before the SQL transaction, so every early return in this
+        // loop used to leave its already-written `<digest>.importing` files (up
+        // to 10 MB each) in the attachment directory with nothing to clean them.
+        let staged_result = (|| -> Result<()> {
+            for a in &snapshot.attachments {
+                let source = files
+                    .get(&a.digest)
+                    .ok_or_else(|| anyhow!("缺少附件字节"))?;
+                let bytes = fs::read(source)
+                    .with_context(|| format!("无法读取附件 {}", source.display()))?;
+                if bytes.len() as u64 != a.bytes || sha256(&bytes) != a.sha256 {
+                    bail!("导入过程中附件校验失败");
                 }
-            } else {
-                let temp = dir.join(format!("{}.importing", a.digest));
-                fs::write(&temp, &bytes)?;
-                staged.push((temp, dest));
+                let dest = self.attachment_file(&a.digest);
+                if dest.exists() {
+                    let existing = fs::read(&dest)?;
+                    if sha256(&existing) != a.sha256 {
+                        bail!("已有附件与备份摘要不一致，停止导入并保留原数据");
+                    }
+                } else {
+                    let temp = dir.join(format!("{}.importing", a.digest));
+                    fs::write(&temp, &bytes)?;
+                    staged.push((temp, dest));
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = staged_result {
+            for (temp, _) in &staged {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(err);
         }
         let imported = self.import_rows(&snapshot);
         if let Err(err) = imported {
@@ -1633,6 +1800,22 @@ impl Engine {
             .optional()?;
         Ok(split_pin(&stored.unwrap_or_default()))
     }
+    /// Every pin list in one query. `refresh()` used to call `pin_ids` once per
+    /// tag, which on a migrated library meant ~13k round trips per save.
+    pub fn all_pins(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag_code,item_ids FROM tag_pins")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (code, ids) = row?;
+            out.insert(code, split_pin(&ids));
+        }
+        Ok(out)
+    }
     /// Pinned ids follow the list order the caller sends. Ids that no longer
     /// exist are dropped so a pin list can never dangle.
     pub fn set_pins(&self, tag: &str, ids: &[String]) -> Result<()> {
@@ -1688,16 +1871,24 @@ impl Engine {
         sql.push_str(&clause);
         params.extend(terms.into_iter().map(rusqlite::types::Value::from));
         sql.push_str(" ORDER BY MAX(COALESCE(u.use_at_ms,0),i.created_ms) DESC, i.id ASC");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut items: Vec<Item> = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), row_to_item)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
+        // Pins are re-ordered in Rust and may sit anywhere in recency order, so
+        // the SQL bound is only safe when there are none. Without it, CLI
+        // `search` (default `--limit 20`) materialised every matching body —
+        // the whole library on a broad query — before throwing the rest away.
         let pins = if tag.is_empty() || tag == "empty" {
             Vec::new()
         } else {
             self.pin_ids(tag)?
         };
+        if pins.is_empty() {
+            sql.push_str(" LIMIT ?");
+            params.push((limit.min(i64::MAX as usize) as i64).into());
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut items: Vec<Item> = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), row_to_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
         if !pins.is_empty() {
             let rank = |id: &str| {
                 pins.iter()
@@ -1753,10 +1944,6 @@ impl Engine {
                 params![id, tag, rank as i64],
             )?;
         }
-        tx.execute(
-            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
-            params![id, content, remark],
-        )?;
         tx.commit()?;
         self.get_item(&id)?.ok_or_else(|| anyhow!("新增记录丢失"))
     }
@@ -1817,12 +2004,12 @@ impl Engine {
                 params![id, tag, rank as i64],
             )?;
         }
-        tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
-        tx.execute(
-            "INSERT INTO fts_items(item_id,content,remark) VALUES(?,?,?)",
-            params![id, content, remark],
-        )?;
-        tx.commit()?;
+        if let Err(err) = tx.commit() {
+            if let Some(path) = new_blob.take() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
         if let Some(digest) = drop_digest {
             let _ = fs::remove_file(self.attachment_file(&digest));
         }
@@ -1862,7 +2049,7 @@ impl Engine {
         self.validate_tags(tags)?;
         let digest = sha256(bytes);
         let same = old.kind == "image" && old.image_digest == digest;
-        if !same && self.attachment_exists(&digest)? {
+        if !same && self.image_is_used(&digest)? {
             bail!("相同图片记录已存在！");
         }
         let mut new_blob: Option<PathBuf> = None;
@@ -1870,9 +2057,16 @@ impl Engine {
             fs::create_dir_all(self.root.join("attachments"))?;
             let path = self.attachment_file(&digest);
             let temp = path.with_extension("adding");
-            fs::write(&temp, bytes)?;
-            fs::rename(&temp, &path)?;
-            new_blob = Some(path);
+            // An orphan blob left by an earlier import may already be on disk;
+            // in that case only the `attachments` row is missing, so do not
+            // rewrite (or later delete) a file that is still the same bytes.
+            if !path.exists() {
+                if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(err.into());
+                }
+                new_blob = Some(path);
+            }
         }
         let rev = bump_rev(&old.rev);
         let tx = match Tx::begin(&self.conn, "kuaite_update_image") {
@@ -1887,7 +2081,7 @@ impl Engine {
         let mut drop_digest: Option<String> = None;
         let result = (|| -> Result<()> {
             if !same {
-                tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
+                tx.execute("INSERT OR IGNORE INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
                     params![digest, mime, bytes.len() as i64, digest])?;
             }
             tx.execute("UPDATE items SET kind='image',content='',remark=?,content_type='',code_lang='',rev=?,image_digest=?,image_mime=?,image_bytes=? WHERE id=?",
@@ -1899,11 +2093,6 @@ impl Engine {
                     params![id, tag, rank as i64],
                 )?;
             }
-            tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
-            tx.execute(
-                "INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)",
-                params![id, remark],
-            )?;
             if old.kind == "image" && !same && !old.image_digest.is_empty() {
                 let shared: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM items WHERE image_digest=?",
@@ -1927,7 +2116,12 @@ impl Engine {
             }
             return Err(err);
         }
-        tx.commit()?;
+        if let Err(err) = tx.commit() {
+            if let Some(path) = new_blob.take() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
         if let Some(digest) = drop_digest {
             let _ = fs::remove_file(self.attachment_file(&digest));
         }
@@ -1959,7 +2153,6 @@ impl Engine {
             };
             tx.execute("DELETE FROM items WHERE id=?", params![id])?;
             tx.execute("DELETE FROM usage_log WHERE item_id=?", params![id])?;
-            tx.execute("DELETE FROM fts_items WHERE item_id=?", params![id])?;
             tx.execute(
                 "INSERT OR IGNORE INTO deleted_items(id) VALUES(?)",
                 params![id],
@@ -2042,11 +2235,13 @@ impl Engine {
     pub fn rename_tag(&self, old: &str, name: &str) -> Result<Tag> {
         let name = name.trim();
         self.validate_tag_name(name)?;
-        let before: String = self
+        let (before, old_explain, old_icon, old_rev): (String, String, String, String) = self
             .conn
-            .query_row("SELECT name FROM tags WHERE code=?", params![old], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT name,explain,icon,rev FROM tags WHERE code=?",
+                params![old],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?
             .ok_or_else(|| anyhow!("标签不存在"))?;
         if before == name {
@@ -2064,12 +2259,14 @@ impl Engine {
         )? {
             bail!("已存在相同标签!");
         }
+        // Keep the imported metadata: a rename is not supposed to reset the
+        // label's own description/icon or invent a different rev scheme.
         let tag = Tag {
             code: legacy_tag_code(name),
             name: name.to_string(),
-            explain: "标签".into(),
-            icon: "tag.png".into(),
-            rev: "2-local".into(),
+            explain: old_explain,
+            icon: old_icon,
+            rev: bump_rev(&old_rev),
         };
         if self.tag_exists(&tag.code)? {
             bail!("标签代码冲突");
@@ -2103,7 +2300,7 @@ impl Engine {
         tx.execute("DELETE FROM tags WHERE code=?", params![code])?;
         tx.execute(
             "INSERT OR IGNORE INTO deleted_tags(id) VALUES(?)",
-            params![format!("//feature/collection/{code}")],
+            params![code],
         )?;
         tx.commit()?;
         Ok(())
@@ -2191,14 +2388,31 @@ impl Engine {
         }
         self.validate_tags(tags)?;
         let digest = sha256(bytes);
-        if self.attachment_exists(&digest)? {
+        if self.image_is_used(&digest)? {
             bail!("相同图片记录已存在！");
         }
         fs::create_dir_all(self.root.join("attachments"))?;
         let path = self.attachment_file(&digest);
         let temp = path.with_extension("adding");
-        fs::write(&temp, bytes)?;
-        fs::rename(&temp, &path)?;
+        let reused = self.attachment_exists(&digest)?;
+        if reused {
+            // The importer keeps unreferenced blobs on purpose, so this file can
+            // already exist while no note points at it. Reuse it instead of
+            // failing on the primary key.
+            if !path.exists() {
+                if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(err.into());
+                }
+            }
+        } else {
+            // A failed write/rename leaves the partial file behind; clean it up on
+            // every early exit instead of leaking up to 10 MB per attempt.
+            if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
+                let _ = fs::remove_file(&temp);
+                return Err(err.into());
+            }
+        }
         let ms = now_ms();
         let mut id = format!("collection/collect/{ms}");
         while self.item_brief(&id)?.is_some() {
@@ -2207,15 +2421,19 @@ impl Engine {
         let tx = match Tx::begin(&self.conn, "kuaite_add_image") {
             Ok(tx) => tx,
             Err(err) => {
-                let _ = fs::remove_file(&path);
+                if !reused {
+                    let _ = fs::remove_file(&path);
+                }
                 return Err(err);
             }
         };
         let result = (|| -> Result<()> {
-            tx.execute(
-                "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
-                params![digest, mime, bytes.len() as i64, digest],
-            )?;
+            if !reused {
+                tx.execute(
+                    "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
+                    params![digest, mime, bytes.len() as i64, digest],
+                )?;
+            }
             tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'image','',?,'','',?,'1-local',?,?,?)",
                 params![id, remark, ms, digest, mime, bytes.len() as i64])?;
             for (rank, tag) in tags.iter().enumerate() {
@@ -2224,18 +2442,23 @@ impl Engine {
                     params![id, tag, rank as i64],
                 )?;
             }
-            tx.execute(
-                "INSERT INTO fts_items(item_id,content,remark) VALUES(?,'',?)",
-                params![id, remark],
-            )?;
             Ok(())
         })();
         if let Err(err) = result {
             drop(tx);
-            let _ = fs::remove_file(&path);
+            if !reused {
+                let _ = fs::remove_file(&path);
+            }
             return Err(err);
         }
-        tx.commit()?;
+        if let Err(err) = tx.commit() {
+            // The transaction rolled back, so the freshly published blob is not
+            // referenced by anything; drop it instead of leaving an orphan.
+            if !reused {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(err);
+        }
         self.get_item(&id)?.ok_or_else(|| anyhow!("新增图片丢失"))
     }
 }
@@ -2532,6 +2755,83 @@ mod tests {
         fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
         assert!(read_legacy_backup(&p).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+    /// The duplicate probe trims with Rust's Unicode `trim()`, so the SQL side
+    /// must fold the same characters; U+3000 and NBSP tails are common after
+    /// pasting from a IME or a web page.
+    #[test]
+    fn duplicate_body_check_agrees_on_unicode_whitespace() {
+        let e = Engine::open_in_memory().unwrap();
+        e.add_text("abc\u{3000}", "", &[], "").unwrap();
+        assert!(e.add_text("abc", "", &[], "").is_err());
+        let e2 = Engine::open_in_memory().unwrap();
+        e2.add_text("x\u{00a0}", "", &[], "").unwrap();
+        assert!(e2.add_text("x", "", &[], "").is_err());
+        // `add_text` trims with Rust's `str::trim`, which does strip U+0085
+        // (NEL), so the SQL side must strip it as well or the two sides drift.
+        // (`normalize_capture` deliberately differs: ECMAScript's `trim()` keeps
+        // NEL, and that function mirrors the original plugin byte for byte.)
+        let e3 = Engine::open_in_memory().unwrap();
+        e3.add_text("y\u{85}", "", &[], "").unwrap();
+        assert!(e3.add_text("y", "", &[], "").is_err());
+    }
+    /// The revision is the syntax-highlight cache key, so every edit must change
+    /// it; a constant suffix left the card showing the first galley forever.
+    #[test]
+    fn every_edit_bumps_the_revision() {
+        let e = Engine::open_in_memory().unwrap();
+        let item = e.add_text("first body", "", &[], "rust").unwrap();
+        let first = e
+            .update_item(&item.id, "second body", "", &[], "rust")
+            .unwrap();
+        let second = e
+            .update_item(&item.id, "third body", "", &[], "rust")
+            .unwrap();
+        assert_ne!(item.rev, first.rev);
+        assert_ne!(first.rev, second.rev);
+    }
+    /// `write_snapshot` wipes `tag_pins`; the rollback path therefore has to
+    /// write the saved pins back or a failed import silently drops them.
+    #[test]
+    fn snapshot_round_trip_keeps_pins() {
+        let e = Engine::open_in_memory().unwrap();
+        let tag = e.add_tag("置顶测试").unwrap();
+        let item = e
+            .add_text("pinned body", "", &[tag.code.clone()], "")
+            .unwrap();
+        e.set_pins(&tag.code, &[item.id.clone()]).unwrap();
+        let snap = e.snapshot().unwrap();
+        assert_eq!(snap.pins.len(), 1);
+        assert_eq!(snap.pins[0].item_ids, vec![item.id.clone()]);
+        let target = Engine::open_in_memory().unwrap();
+        target.restore_snapshot(&snap).unwrap();
+        assert_eq!(target.pin_ids(&tag.code).unwrap(), vec![item.id.clone()]);
+        // The pin survives the wipe-and-rewrite cycle a rollback performs.
+        target.restore_snapshot(&snap).unwrap();
+        assert_eq!(target.pin_ids(&tag.code).unwrap(), vec![item.id.clone()]);
+    }
+    #[test]
+    fn an_unreferenced_attachment_does_not_block_adding_that_image() {
+        // The importer keeps blobs that no note references. Adding a note with
+        // exactly those bytes must succeed and reuse the existing attachment.
+        let e = Engine::open_in_memory().unwrap();
+        let png = b"\x89PNG\r\n\x1a\norphan-blob";
+        let digest = sha256(png);
+        // Publish a blob first, then register it as an unreferenced attachment
+        // without going through `add_image_bytes` (which would create a note).
+        fs::create_dir_all(e.root.join("attachments")).unwrap();
+        fs::write(e.attachment_file(&digest), png).unwrap();
+        e.conn
+            .execute(
+                "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,'image/png',?,?,'')",
+                params![digest, png.len() as i64, digest],
+            )
+            .unwrap();
+        let item = e
+            .add_image_bytes(png, "image/png", "孤儿附件", &[])
+            .unwrap();
+        assert_eq!(item.image_digest, digest);
+        assert!(e.add_image_bytes(png, "image/png", "again", &[]).is_err());
     }
     #[test]
     fn unicode_case_folding_terms_and_literal_wildcards() {
