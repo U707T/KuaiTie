@@ -337,6 +337,11 @@ fn run() -> Result<()> {
                 }
             }
             let start = Instant::now();
+            // `reserve_new_db` opens the file directly, so the directory has to
+            // exist first; this is also the only thing the old `Engine::open`
+            // call did before reserving.
+            fs::create_dir_all(&root)
+                .with_context(|| format!("无法创建数据目录 {}", root.display()))?;
             // Exclusive creation: `create_new` fails if any database file is
             // already there, so this process either owns the new database or
             // stops before touching anything. Only an owned database is ever
