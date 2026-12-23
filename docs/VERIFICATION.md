@@ -31,6 +31,24 @@
 
 工作流**不含**任何 `release`/`publish`/写权限步骤：本仓库只产出 Actions 制品，不自动创建 Release。
 
+### 2.1 全量审查修复后的验证（本轮）
+
+本轮按功能链把 `kuaitie-core` / `kuaitie-app` / `kuaitie-cli` 与 CI、文档全部读了一遍，修复项见第 9 节。最终提交及结果：
+
+```text
+run 51383553469  提交 e488049  success（全部步骤 success，无失败 job）
+  Format check (rustfmt, read-only)              success
+  Lint workspace / Lint app UI tests             success
+  Core tests（23 passed）                        success
+  App logic tests / offscreen rendering（10 passed）  success
+  App unit tests（3 passed）                     success
+  Build desktop and CLI (release)                success
+  CLI smoke test against synthetic fixtures      success
+  Package portable Windows app and CLI           success
+```
+
+前几轮在该提交之前失败过 4 次，原因都可复现且已修掉，留作记录：`Format check` 两次（新增的 rustfmt 门禁抓到未格式化代码，已应用 CI 生成的 `rustfmt-patch`）、一次 `E0425`（我给一个不写附件的函数加了 `new_blob` 清理）、一次 CLI 冒烟失败（`create_new` 预留数据库前没有先建目标目录）。
+
 ## 3. 制品
 
 制品名 `KuaiTie-windows-x64`（便携 ZIP）。下表是首个全绿运行（run 50878840460）的制品内容与大小；锁定哈希那一节对应更晚的 run 50904801978，因此 `KuaiTie.exe` 的体积随代码增长（24,978,944 → 28,898,816 B），以该节给出的哈希与体积为准：
@@ -231,3 +249,31 @@ RegisterHotKey 探测（Ctrl+Alt+Space / Ctrl+Alt+N）：
 - 说明：16,715 条真实库本机用 Python 复现同一 UDF 做只读基准，单关键词约 150–160 ms（冷读约 740 ms）；列表加载与输入不再搬运/复制全部正文。
 
 本机虚拟显示适配器（GameViewer/OrayIdd）下 GPU 窗口的 GDI 截图仍为空白（裸 eframe 对照同样如此），悬浮条的实际像素外观需在物理显示器确认；进程、热键占用与离屏 egui 渲染由上述自动化覆盖。
+
+## 9. 全量审查后的修复清单（提交 e488049）
+
+只列**改了什么、为什么**，验证状态见上一节。均为代码/流程修复，没有引入新依赖，也没有改变「本地不编译、不下载 Rust」的分工。
+
+数据安全与一致性：
+
+- 替换已有资料库前，先在同一把写锁内生成 `before-import-<时间戳>/` 完整副本（`kuaitie.db` + 全部 `attachments/`，含未被引用的图片），失败即中止并清理半成品。原先只导出 JSON，而那个 JSON 又**不能**被 `import` 读回，等于没有可用备份。
+- 附件文件在提交行之前发布，且只删除**本次调用创建**的文件；导入/保存失败或另一个写者并发写入时，不会误删已存在的附件。重复正文与 id 分配移入写事务内部。
+- 导出改为「同目录唯一临时文件 + 硬链接发布」（桌面端保存对话框确认后才用 rename 覆盖）；`VACUUM INTO` 失败不会留下半成品再触发「目标已存在」。
+- CLI 的 `info` / `search` / `export` 以**只读**方式打开：不再隐式迁移库、不建 WAL/-shm、不改写只想查阅的库。
+- 导入校验新增：条目 id 含 `\u{1f}`（置顶分隔符）拒绝、文本条目带图片引用拒绝、附件路径含 NTFS 数据流冒号拒绝、图片字节与声明格式不符拒绝。
+- `Tx::commit` 先执行 COMMIT 再标记完成；COMMIT 失败会显式回滚，不会让后续写入退化成一个永不提交的 SAVEPOINT。`write_snapshot` 补写 `tag_pins`，回滚不再丢置顶。
+
+界面与平台：
+
+- 选中项越页：方向键/复制/保存后让页码跟随选中项，不再出现「高亮消失、Enter 却粘贴了看不见的那条」。
+- 删除/删标签失败时保留目标集合，重试不会再报「已删除 0 条」；标签删除对话框也不再卡死。
+- 图片记录里 Ctrl+S 生效；输入框里没回车的标签在保存时提交，创建失败则保留草稿不保存记录。
+- Esc 先关右键菜单（原先会直接把窗口收进托盘），右键菜单互斥；窗口隐藏时统一清理浮层状态。
+- 主题「跟随系统」不再因过期缓存被忽略；设置写入失败立即提示；损坏的 `settings.json` 被隔离备份而不是静默覆盖。
+- 截图：取消/关闭对话框都会恢复窗口；截图走原生隐藏，避免 winit 隐藏后丢帧导致窗口一直不可见；编码后超过 10 MB 直接报错而不是等到保存才失败；像素转换原地完成，峰值内存减半。
+- 批量清单虚拟化（固定行高），16k 条库不再每帧建上万控件；「全选」只统计当前结果集。
+- 自动粘贴改为**先记录目标窗口、注入前复核前台窗口仍是它**；失败提示「已复制，请手动 Ctrl+V」而不是谎报成功。
+
+性能：`refresh()` 不再每次保存都跑全库 `integrity_check` 与「每标签一次」置顶查询（改为一次 `all_pins()`）；删除只写不读的 FTS5 表（schema v3），库体积与导入时间下降。
+
+CLI / CI / 文档：CLI 支持 `KUAITE_DATA`、拒绝重复与未知参数、错误带路径上下文、失败导入清理目录后可重试；CI 的 `cargo fmt --check` 成为硬门禁、`ui_smoke` 纳入 clippy、拒绝用例分离 stdout/stderr、缓存 key 含 `Cargo.lock`、制品只上传 ZIP 与校验文件、`SHA256SUMS.txt` 改为标准两列；测试夹具规则与 core 上限对齐；README/USAGE 按实际行为改写（悬浮条是标签网格、置顶不会自动粘贴、默认渲染后端是 Glow）。
