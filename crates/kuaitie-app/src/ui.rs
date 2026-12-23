@@ -20,6 +20,9 @@ const QUICK_SEARCH_ID: &str = "kuaite-quick-search";
 const QUICK_SCROLL: &str = "kuaite-quick-list";
 /// Tags shown by the collapsed quick palette (8 columns × 2 rows).
 const QUICK_VISIBLE_TILES: usize = 16;
+/// Fixed height of one batch-checklist row. `ScrollArea::show_rows` assumes
+/// every row is exactly this tall, so the row content is clamped to it.
+const BATCH_ROW_HEIGHT: f32 = 40.0;
 /// Decoded images above this pixel count are refused so a malformed backup
 /// cannot allocate gigabytes of RGBA memory.
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
@@ -144,8 +147,9 @@ impl ImageDraft {
         }
     }
     fn from_encoded(bytes: &[u8], mime: &'static str) -> Result<Self> {
+        check_image_bytes(bytes)?;
+        check_encoded_dimensions(bytes)?;
         let decoded = image::load_from_memory(bytes).context("图片解码失败")?;
-        check_image_size(decoded.width(), decoded.height())?;
         let rgba = decoded.to_rgba8();
         let (w, h) = rgba.dimensions();
         let mut png = Vec::new();
@@ -214,6 +218,65 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+/// Decode guard shared by every attachment decode path. The byte limit is
+/// checked before the decoder runs so a corrupt or oversized blob costs one
+/// header read instead of a full (and possibly multi-gigabyte) decode.
+fn check_image_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        bail!("图片数据为空");
+    }
+    if bytes.len() as u64 > kuaitie_core::MAX_IMAGE_BYTES {
+        bail!(
+            "图片大小超过 {} M",
+            kuaitie_core::MAX_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+/// Reads only the image header to enforce the pixel bound before decoding.
+/// `into_dimensions` parses just the dimensions, so an oversized or truncated
+/// attachment is rejected without allocating its RGBA buffer.
+fn check_encoded_dimensions(bytes: &[u8]) -> Result<()> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("图片格式无效")?;
+    let (width, height) = reader.into_dimensions().context("图片解码失败")?;
+    check_image_size(width, height)
+}
+
+/// Stage the tag text currently typed in the editor as a selected tag.
+/// An existing tag is referenced by code and the input is cleared; an unknown
+/// name is returned through `create_tag` (the caller creates the row first,
+/// because `save_form` validates tag foreign keys) and the typed text is kept
+/// so a failed creation does not discard the user's draft.
+fn commit_tag_draft(
+    form: &mut NoteForm,
+    options: &[Tag],
+    names: &HashMap<String, String>,
+    create_tag: &mut Option<String>,
+) {
+    let new = form.tag_query.trim().to_string();
+    if new.is_empty() {
+        return;
+    }
+    let already_selected = form
+        .selected_tags
+        .iter()
+        .any(|c| names.get(c).map(String::as_str).unwrap_or(c.as_str()) == new);
+    if already_selected {
+        form.tag_query.clear();
+        return;
+    }
+    match options.iter().find(|t| t.name == new) {
+        Some(tag) => {
+            form.selected_tags.push(tag.code.clone());
+            form.tag_query.clear();
+        }
+        None => *create_tag = Some(new),
+    }
+}
+
 pub struct KuaiTie {
     engine: Option<Engine>,
     data_root: PathBuf,
@@ -255,6 +318,9 @@ pub struct KuaiTie {
     menu_tag: Option<(String, egui::Pos2)>,
     toast: Option<Toast>,
     textures: HashMap<String, egui::TextureHandle>,
+    /// Digests whose attachment could not be decoded. Without this, a corrupt
+    /// blob would be re-read and re-decoded on every single paint.
+    textures_failed: HashSet<String>,
     code_cache: HashMap<String, std::sync::Arc<egui::Galley>>,
     hotkey: crate::platform::Hotkey,
     hotkey_events: std::sync::mpsc::Receiver<crate::platform::HotkeyAction>,
@@ -331,11 +397,33 @@ impl Default for Settings {
     }
 }
 
-fn load_settings(path: &Path) -> Settings {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Read the settings file and report a parse failure instead of silently
+/// replacing a damaged file with defaults (and then overwriting it on exit).
+fn load_settings(path: &Path) -> (Settings, Option<String>) {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(settings) => (settings, None),
+            Err(err) => {
+                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                let quarantined = path.with_extension(format!("bad-{stamp}.json"));
+                let note = match std::fs::rename(path, &quarantined) {
+                    Ok(()) => format!(
+                        "设置文件无法解析（{err}）；已备份为 {} 并恢复默认设置",
+                        quarantined.display()
+                    ),
+                    Err(keep) => format!(
+                        "设置文件无法解析（{err}）；备份副本失败（{keep}），将使用默认设置"
+                    ),
+                };
+                (Settings::default(), Some(note))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
+        Err(err) => (
+            Settings::default(),
+            Some(format!("无法读取设置文件：{err}；本次使用默认设置")),
+        ),
+    }
 }
 
 impl KuaiTie {
@@ -354,7 +442,7 @@ impl KuaiTie {
     pub fn new_with_root(ctx: &egui::Context, root: PathBuf) -> Result<Self> {
         view::install(ctx);
         let db_path = root.join("kuaitie.db");
-        let settings = load_settings(&root.join("settings.json"));
+        let (settings, settings_warning) = load_settings(&root.join("settings.json"));
         let preferred = settings
             .dark
             .or_else(|| ctx.system_theme().map(|t| t == egui::Theme::Dark));
@@ -403,7 +491,7 @@ impl KuaiTie {
             batch_ids: HashSet::new(),
             view: ViewMode::Normal,
             dark: preferred.unwrap_or(false),
-            preferred_theme: preferred,
+            preferred_theme: settings.dark,
             dialog: None,
             form: None,
             form_key: 0,
@@ -416,6 +504,7 @@ impl KuaiTie {
             menu_tag: None,
             toast: None,
             textures: HashMap::new(),
+            textures_failed: HashSet::new(),
             code_cache: HashMap::new(),
             hotkey,
             hotkey_events,
@@ -449,7 +538,7 @@ impl KuaiTie {
             import_path: String::new(),
             import_report: None,
             settings,
-            storage_warning: None,
+            storage_warning: settings_warning,
             capture_at: None,
             paste_reports: Vec::new(),
         };
@@ -465,6 +554,11 @@ impl KuaiTie {
         }
         if let Some(error) = app.tray_error.clone() {
             app.toast(ToastKind::Warning, format!("后台托盘不可用：{error}"));
+        }
+        if let Some(warning) = app.storage_warning.clone() {
+            // Surface a damaged/unreadable settings file at startup as well as
+            // in the settings sheet.
+            app.toast(ToastKind::Warning, warning);
         }
         // Idle frames are event-driven: tray/hotkey threads request repaint,
         // while toasts and screenshot work schedule their own one-shot wakeups.
@@ -776,6 +870,10 @@ impl KuaiTie {
             }
         }
         self.textures.retain(|k, _| needed.contains(k));
+        // A digest that already failed stays failed until its row scrolls out
+        // of the visible page: retrying a corrupt blob every frame was the
+        // actual cost, not the failed decode itself.
+        self.textures_failed.retain(|k| needed.contains(k));
         // Only the rows that can be painted this frame can have a code galley;
         // collecting every one of 16k result ids per frame was wasted work.
         let mut live: HashSet<String> = HashSet::new();
@@ -801,6 +899,9 @@ impl KuaiTie {
             if self.textures.contains_key(digest) {
                 continue;
             }
+            if self.textures_failed.contains(digest) {
+                continue;
+            }
             if budget == 0 {
                 ctx.request_repaint();
                 break;
@@ -809,6 +910,9 @@ impl KuaiTie {
             let loaded = e
                 .attachment_bytes(digest)
                 .ok()
+                .filter(|bytes| {
+                    check_image_bytes(bytes).is_ok() && check_encoded_dimensions(bytes).is_ok()
+                })
                 .and_then(|bytes| image::load_from_memory(&bytes).ok());
             if let Some(img) = loaded {
                 // Cards never display native-resolution images. Keeping a
@@ -827,6 +931,9 @@ impl KuaiTie {
                     );
                     self.textures.insert(digest.clone(), tex);
                 }
+            } else {
+                // Remember the failure so this digest is not retried per frame.
+                self.textures_failed.insert(digest.clone());
             }
         }
     }
@@ -855,8 +962,9 @@ impl KuaiTie {
         let result: Result<()> = (|| match item.kind.as_str() {
             "image" => {
                 let bytes = e.attachment_bytes(&item.image_digest)?;
+                check_image_bytes(&bytes)?;
+                check_encoded_dimensions(&bytes)?;
                 let decoded = image::load_from_memory(&bytes).context("图片解码失败")?;
-                check_image_size(decoded.width(), decoded.height())?;
                 let rgba = decoded.to_rgba8();
                 let (w, h) = rgba.dimensions();
                 crate::platform::set_clipboard(crate::platform::ClipboardData::Image {
@@ -908,18 +1016,19 @@ impl KuaiTie {
                     // `Visible(false)` is only applied after this frame returns, so
                     // injecting Ctrl+V here would type into KuaiTie's own window.
                     // A detached thread waits for the OS to leave the hidden window
-                    // and then sends the keystroke to whatever now has focus.
+                    // and verifies that the target still has focus.
                     //
                     // The injection can legitimately fail (UIPI blocks input to an
                     // elevated target, or the user keeps a modifier held), so report
                     // it instead of pretending the paste happened.
                     let (report_tx, report_rx) = std::sync::mpsc::channel();
+                    let target = crate::platform::paste_target();
                     self.paste_reports.push(report_rx);
                     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
                     let delay = if focused { 170 } else { 80 };
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(delay));
-                        let _ = report_tx.send(crate::platform::paste_foreground());
+                        let _ = report_tx.send(crate::platform::paste_foreground(target));
                     });
                 }
                 self.toast(
@@ -927,9 +1036,9 @@ impl KuaiTie {
                     if copy_line.is_some() {
                         "该行文本已复制"
                     } else if injected {
-                        "已复制并发送 Ctrl+V"
+                        "已复制，正在尝试自动粘贴"
                     } else if paste {
-                        "已复制（窗口未隐藏，未自动粘贴）"
+                        "已复制，自动粘贴未开启"
                     } else {
                         "已复制"
                     },
@@ -1024,6 +1133,10 @@ impl KuaiTie {
                 bail!("原图片无法解码，已取消保存；可删除该记录或重新选择图片");
             }
             if let Some(image) = &form.image {
+                // Every branch returns the saved id so the caller can select it
+                // and follow it to its page; the image paths used to return
+                // `None`, which left the selection (and the page) on whatever
+                // row happened to be highlighted before the save.
                 if form.id.is_none() || !form.original_image {
                     if let Some(id) = &form.id {
                         e.update_image_item(
@@ -1033,13 +1146,15 @@ impl KuaiTie {
                             &form.remark,
                             &form.selected_tags,
                         )?;
+                        Ok(Some(id.clone()))
                     } else {
-                        e.add_image_bytes(
+                        let added = e.add_image_bytes(
                             &image.png,
                             image.mime,
                             &form.remark,
                             &form.selected_tags,
                         )?;
+                        Ok(Some(added.id))
                     }
                 } else if let Some(id) = &form.id {
                     let old = e.get_item(id)?.ok_or_else(|| anyhow!("记录不存在"))?;
@@ -1056,8 +1171,10 @@ impl KuaiTie {
                             &form.selected_tags,
                         )?;
                     }
+                    Ok(Some(id.clone()))
+                } else {
+                    Ok(None)
                 }
-                Ok(None)
             } else if let Some(id) = &form.id {
                 e.update_item(
                     id,
@@ -1087,6 +1204,14 @@ impl KuaiTie {
                 if let Some(id) = id {
                     if let Some(i) = self.position_of(&id) {
                         self.selected = i;
+                        if self.follow_selected_page() {
+                            self.load_bodies();
+                        }
+                    } else {
+                        // The saved note is filtered out (e.g. a new note that
+                        // does not match the active tag or query), so there is
+                        // no row to highlight; keep a valid index.
+                        self.selected = 0;
                     }
                 }
                 self.toast(ToastKind::Success, "记录已保存");
@@ -1242,14 +1367,18 @@ impl KuaiTie {
         let path = self.data_root.join("settings.json");
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
-                self.storage_warning = Some(format!("设置目录创建失败：{e}"));
+                let msg = format!("设置目录创建失败：{e}");
+                self.storage_warning = Some(msg.clone());
+                self.toast(ToastKind::Warning, msg);
                 return;
             }
         }
         let bytes = match serde_json::to_vec_pretty(&self.settings) {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.storage_warning = Some(format!("设置序列化失败：{e}"));
+                let msg = format!("设置序列化失败：{e}");
+                self.storage_warning = Some(msg.clone());
+                self.toast(ToastKind::Warning, msg);
                 return;
             }
         };
@@ -1258,7 +1387,9 @@ impl KuaiTie {
             // Written into a field nobody rendered, so a read-only data
             // directory used to swallow every preference change silently.
             let _ = std::fs::remove_file(&tmp);
-            self.storage_warning = Some(format!("设置未写入 {}：{e}", path.display()));
+            let msg = format!("设置未写入 {}：{e}", path.display());
+            self.storage_warning = Some(msg.clone());
+            self.toast(ToastKind::Warning, msg);
         } else {
             self.storage_warning = None;
         }
@@ -1300,9 +1431,18 @@ impl KuaiTie {
             // Viewport commands take effect after this frame, so the grab itself
             // has to wait for the next one (see `poll_capture`). Capturing right
             // away would put KuaiTie's own window into the picture.
+            // Hide through the native helper: winit's `Visible(false)` can drop
+            // the scheduled repaint that would trigger the capture, leaving the
+            // window invisible and `capture_at` pending forever.
+            self.window_visible = false;
+            let hwnd = crate::platform::window::main();
+            if hwnd != 0 {
+                crate::platform::window::hide(hwnd);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.capture_at = Some(Instant::now() + Duration::from_millis(220));
             ctx.request_repaint_after(Duration::from_millis(230));
+            ctx.request_repaint();
         }
         #[cfg(not(windows))]
         {
@@ -1320,6 +1460,7 @@ impl KuaiTie {
         // back onto a form the user already closed.
         if self.form.is_none() {
             self.capture_at = None;
+            self.window_visible = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.request_repaint();
             return;
@@ -1351,14 +1492,14 @@ impl KuaiTie {
             }
             Err(e) => self.error("屏幕截图失败", e),
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
+        self.show_main_window(ctx);
     }
     fn start_import(&mut self, path: PathBuf) {
-        if self.items.is_empty() {
-            self.do_import(path);
-            return;
+        match self.engine.as_ref().map(|e| e.is_empty()) {
+            Some(Ok(true)) => return self.do_import(path),
+            Some(Ok(false)) => {}
+            Some(Err(err)) => return self.error("无法确认资料库状态", err),
+            None => return self.toast(ToastKind::Error, "本地资料库不可用"),
         }
         // Import is a whole-database replacement. Preserve existing data before
         // replacement and make the user explicitly confirm the target path.
@@ -1367,22 +1508,10 @@ impl KuaiTie {
         self.import_report = None;
     }
     fn do_import(&mut self, path: PathBuf) {
-        if !self.items.is_empty() {
-            // Never overwrite the only local copy. Keep a complete backup in
-            // the app data directory before changing the database.
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup = self.data_root.join(format!("before-import-{stamp}.json"));
-            let exported = match self.engine.as_ref() {
-                Some(e) => e.export_json(&backup),
-                None => return,
-            };
-            if let Err(err) = exported {
-                self.error("导入前备份失败", err);
-                return;
-            }
-        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let backup = self.data_root.join(format!("before-import-{stamp}"));
         let imported = match self.engine.as_mut() {
-            Some(e) => e.import_file(&path),
+            Some(e) => e.import_protected(&path, &backup),
             None => return,
         };
         match imported {
@@ -1392,13 +1521,11 @@ impl KuaiTie {
                 self.mode = Mode::All;
                 self.tag_code.clear();
                 self.query.clear();
-                // A replacement import is where corruption would surface, so it
-                // is one of the two places that still run the full check.
-                if let Some(e) = self.engine.as_ref() {
-                    if let Err(err) = e.integrity_check() {
-                        self.error("导入后校验失败", err);
-                    }
-                }
+                self.batch = false;
+                self.batch_ids.clear();
+                self.selected = 0;
+                self.page = 1;
+                self.code_cache.clear();
                 self.refresh();
                 self.import_report = Some(format!(
                     "已导入 {} 条记录、{} 个标签、{} 个附件。",
@@ -1632,6 +1759,12 @@ impl KuaiTie {
     }
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_visible = false;
+        // A hidden window must not keep a popup/menu "open": the next show
+        // would repaint it at a stale position, and the outside-click handler
+        // could then act on a stale target.
+        self.menu_note = None;
+        self.menu_tag = None;
+        self.main_menu_open = false;
         // Keep a hidden search TextEdit from scheduling its blinking-cursor
         // repaint loop while the main HWND is parked in the tray.
         ctx.memory_mut(|memory| memory.stop_text_input());
@@ -1768,26 +1901,46 @@ impl KuaiTie {
             }
             return;
         }
+        // Tab / Shift+Tab are the only way to reach a tile that does not sit on
+        // the arrow grid, so the palette walks the whole list with them and
+        // wraps at both ends.
+        let back_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
+        let forward_tab = if back_tab {
+            false
+        } else {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab))
+        };
         let cols = 8usize;
         // The collapsed palette paints at most 16 tiles and clamps the selection
-        // back to that range at the end of the frame, so moving past tile 16 did
-        // nothing visible ("按 ↓ 不动"). Treat the visible range as the bound
-        // and expand the palette when the keyboard walks past it.
+        // back to that range at the end of the frame, so a move past tile 16 did
+        // nothing visible ("按 ↓ 不动"). Any move that would land outside the
+        // collapsed range expands the palette instead of being clamped away.
         let collapsed_limit = QUICK_VISIBLE_TILES.min(total);
         let mut selected = self.quick_selected;
-        if down {
-            selected += cols;
-            if !self.quick_expanded && selected >= collapsed_limit {
-                self.quick_expanded = true;
-                self.apply_quick_size(ctx);
-            }
-            selected = selected.min(total - 1);
+        if forward_tab {
+            selected = if selected + 1 >= total {
+                0
+            } else {
+                selected + 1
+            };
+        } else if back_tab {
+            selected = if selected == 0 {
+                total - 1
+            } else {
+                selected - 1
+            };
+        } else if down {
+            selected = (selected + cols).min(total - 1);
         } else if up {
             selected = selected.saturating_sub(cols);
         } else if right {
             selected = (selected + 1).min(total - 1);
         } else if left {
             selected = selected.saturating_sub(1);
+        }
+        if selected >= collapsed_limit && !self.quick_expanded {
+            self.quick_expanded = true;
+            self.apply_quick_size(ctx);
         }
         if selected != self.quick_selected {
             self.quick_selected = selected;
@@ -1866,23 +2019,23 @@ impl KuaiTie {
         if self.view != ViewMode::Normal {
             return;
         }
+        // Esc closes an open context menu first: it is the innermost surface,
+        // and falling through to the search box (or to `hide_window`) hid the
+        // whole app while the popup stayed open.
+        if self.menu_note.is_some() && esc {
+            self.menu_note = None;
+            return;
+        }
+        if self.menu_tag.is_some() && esc {
+            self.menu_tag = None;
+            return;
+        }
         if search_focus && esc {
             if !self.query.is_empty() {
                 self.set_query(String::new());
             } else {
                 self.hide_window(ctx);
             }
-            return;
-        }
-        if self.menu_note.is_some() && esc {
-            self.menu_note = None;
-            return;
-        }
-        // The tag context menu had no Esc branch, so Esc fell through to
-        // `hide_window` and parked the app in the tray while the menu stayed
-        // open; showing the window again later re-drew it at a stale position.
-        if self.menu_tag.is_some() && esc {
-            self.menu_tag = None;
             return;
         }
         if esc && !typing {
@@ -2075,10 +2228,13 @@ impl KuaiTie {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        // The native save dialog already prompted the user to confirm replacing
+        // an existing file, so honour that confirmation with an atomic rename.
+        // (The CLI keeps its documented "never overwrite" behaviour.)
         let result = if json {
-            engine.export_json(&path)
+            engine.export_json_overwrite(&path)
         } else {
-            engine.export_sqlite(&path)
+            engine.export_sqlite_overwrite(&path)
         };
         match result {
             Ok(()) => self.toast(ToastKind::Success, format!("已导出到 {}", path.display())),
@@ -2562,16 +2718,25 @@ impl KuaiTie {
         }
     }
     fn batch_list(&mut self, ui: &mut Ui) {
-        let p = view::palette(self.dark);
         let total = self.results.len();
-        let selected = self.batch_ids.len();
+        // Count only selected rows that are actually in the current result set.
+        // The old `selected == total` compared a set that may still hold ids from
+        // another filter, which flipped the "全选" checkbox at random.
+        let selected = self
+            .results
+            .iter()
+            .filter(|slot| {
+                self.items
+                    .get(**slot)
+                    .is_some_and(|b| self.batch_ids.contains(&b.id))
+            })
+            .count();
         let all = total > 0 && selected == total;
         let mut checked = all;
         if ui
             .checkbox(&mut checked, format!("全选  ·  已选 {selected} 条"))
             .changed()
         {
-            self.batch_ids.clear();
             if checked {
                 let ids: Vec<String> = self
                     .results
@@ -2580,6 +2745,12 @@ impl KuaiTie {
                     .map(|item| item.id.clone())
                     .collect();
                 self.batch_ids.extend(ids);
+            } else {
+                for slot in &self.results {
+                    if let Some(b) = self.items.get(*slot) {
+                        self.batch_ids.remove(&b.id);
+                    }
+                }
             }
         }
         ui.separator();
@@ -2589,36 +2760,32 @@ impl KuaiTie {
         // reading every body of a 16k library while the checklist is open.
         //
         // The rows are virtualised with `show_rows` like the sidebar: building
-        // one Frame + checkbox + two labels for every result meant ~16k widget
+        // one Frame + checkbox + labels for every result meant ~16k widget
         // layouts per frame on a real library, which froze the checklist.
+        // Row data (id/kind/remark) is borrowed per visible row instead of being
+        // cloned for the whole result set on every frame.
         let page_start = (self.page.saturating_sub(1)) * view::PAGE;
         let page_end = (page_start + view::PAGE).min(total);
-        let row_height = ui.spacing().interact_size.y.max(34.0) + 6.0;
-        // Snapshot the (small) per-row data the closure needs: `show_rows` takes
-        // `&mut Ui`, so borrowing `self` inside it while mutating `batch_ids` is
-        // not possible. Only ids/kind/remark are copied, never bodies.
-        let rows: Vec<(String, String, String)> = self
-            .results
-            .iter()
-            .filter_map(|slot| self.items.get(*slot))
-            .map(|b| (b.id.clone(), b.kind.clone(), b.remark.clone()))
-            .collect();
+        let results = &self.results;
+        let items = &self.items;
         let bodies = &self.bodies;
         let batch_ids = &self.batch_ids;
         let mut toggled: Option<(String, bool)> = None;
         ScrollArea::vertical()
             .id_salt(BATCH_SCROLL)
             .auto_shrink([false, false])
-            .show_rows(ui, row_height, total, |ui, range| {
+            .show_rows(ui, BATCH_ROW_HEIGHT, total, |ui, range| {
                 for idx in range {
-                    let Some((id, kind, remark)) = rows.get(idx) else {
+                    let Some(brief) = results.get(idx).and_then(|slot| items.get(*slot)) else {
                         continue;
                     };
-                    let title = if kind == "image" {
+                    let id = brief.id.as_str();
+                    let remark = brief.remark.as_str();
+                    let title = if brief.kind == "image" {
                         if remark.is_empty() {
                             "（无备注图片）".to_string()
                         } else {
-                            remark.clone()
+                            remark.to_string()
                         }
                     } else if (page_start..page_end).contains(&idx) {
                         let body = bodies.get(id).map(String::as_str).unwrap_or("");
@@ -2626,39 +2793,30 @@ impl KuaiTie {
                     } else if remark.is_empty() {
                         "（正文按需载入）".to_string()
                     } else {
-                        remark.clone()
+                        remark.to_string()
                     };
                     let mut on = batch_ids.contains(id);
-                    let title_text = title.replace('\n', "  ");
-                    Frame::new()
-                        .fill(p.card)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(9))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut on, "").changed() {
-                                    toggled = Some((id.clone(), on));
-                                }
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:>3}. {}",
-                                            idx + 1,
-                                            view::truncate_chars(&title_text, 95)
-                                        ))
-                                        .size(13.5),
-                                    );
-                                    if !remark.is_empty() && kind == "text" {
-                                        ui.label(
-                                            RichText::new(remark.clone())
-                                                .size(12.0)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(6.0);
+                    // One fixed-height line per row: `show_rows` relies on a
+                    // constant height, and a second wrapped label made rows
+                    // taller than the stride (overlapping/mis-clicked rows).
+                    let line = format!(
+                        "{:>3}. {}",
+                        idx + 1,
+                        view::truncate_chars(&title.replace('\n', "  "), 95)
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), BATCH_ROW_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if ui.checkbox(&mut on, "").changed() {
+                                toggled = Some((id.to_string(), on));
+                            }
+                            // `truncate` keeps the row on one line: a wrapped
+                            // label would grow past BATCH_ROW_HEIGHT and the
+                            // virtualised rows would no longer line up.
+                            ui.add(egui::Label::new(RichText::new(line).size(13.5)).truncate());
+                        },
+                    );
                 }
             });
         if let Some((id, on)) = toggled {
@@ -2967,29 +3125,9 @@ impl KuaiTie {
                 .collect();
             if tag_resp.changed() {}
             let entered = tag_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            // A tag typed but not confirmed with Enter used to evaporate when the
-            // user clicked Save instead. Commit it on save exactly like Enter
-            // does, so "type a label, then save" works as expected.
-            if entered || (save && !form.tag_query.trim().is_empty()) {
-                let new = form.tag_query.trim().to_string();
-                if !new.is_empty()
-                    && !form
-                        .selected_tags
-                        .iter()
-                        .any(|c| names.get(c).map(String::as_str).unwrap_or(c.as_str()) == new)
-                {
-                    if let Some(tag) = options.iter().find(|t| t.name == new) {
-                        form.selected_tags.push(tag.code.clone());
-                    } else {
-                        // Never stage a derived code without first creating the
-                        // corresponding tag row; save_form validates tag FKs.
-                        create_tag = Some(new);
-                    }
-                    form.tag_query.clear();
-                    if entered {
-                        tag_resp.request_focus();
-                    }
-                }
+            if entered {
+                commit_tag_draft(form, &options, &names, &mut create_tag);
+                tag_resp.request_focus();
             }
             if !filter.is_empty() && !candidates.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -3192,17 +3330,39 @@ impl KuaiTie {
                 form.focus_pending = true;
             }
         }
+        // The Save button and Ctrl+S are only known after the tag field has been
+        // drawn above, so a label typed and then saved (instead of confirmed
+        // with Enter) has to be committed here as well. Previously this ran
+        // before `save` was set, so "type a label, click Save" silently dropped
+        // the draft tag.
+        if save {
+            if let Some(form) = self.form.as_mut() {
+                if !form.tag_query.trim().is_empty() {
+                    commit_tag_draft(form, &options, &names, &mut create_tag);
+                }
+            }
+        }
+        // A failed tag creation must not fall through to saving the note
+        // without that tag: the dialog stays open with the typed draft intact.
+        let mut tag_failed = false;
         if let Some(name) = create_tag {
             let created = self.engine.as_ref().map(|e| e.add_tag(&name));
             match created {
                 Some(Ok(tag)) => {
                     if let Some(form) = self.form.as_mut() {
                         form.selected_tags.push(tag.code.clone());
+                        form.tag_query.clear();
                     }
                     self.refresh();
                 }
-                Some(Err(err)) => self.error("创建标签失败", err),
-                None => self.toast(ToastKind::Error, "本地资料库不可用，无法创建标签"),
+                Some(Err(err)) => {
+                    tag_failed = true;
+                    self.error("创建标签失败", err);
+                }
+                None => {
+                    tag_failed = true;
+                    self.toast(ToastKind::Error, "本地资料库不可用，无法创建标签");
+                }
             }
         }
         if pick_file {
@@ -3212,12 +3372,17 @@ impl KuaiTie {
             self.capture(ctx);
         }
         if cancel && self.dialog == Some(Dialog::Note) {
-            self.capture_at = None;
+            // If a screenshot was pending, the window is hidden; restore it
+            // immediately so cancelling never leaves the app invisible.
+            let had_capture = self.capture_at.take().is_some();
+            if had_capture && !self.window_visible {
+                self.show_main_window(ctx);
+            }
             self.dialog = None;
             self.form = None;
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
         }
-        if save {
+        if save && !tag_failed {
             self.save_form(ctx);
         }
     }
@@ -3696,7 +3861,7 @@ impl KuaiTie {
                                 );
                                 if let Some(warning) = self.storage_warning.clone() {
                                     ui.label(
-                                        RichText::new(format!("设置未能保存：{warning}"))
+                                        RichText::new(warning)
                                             .size(12.0)
                                             .color(view::ERROR),
                                     );
@@ -3845,7 +4010,12 @@ impl KuaiTie {
                 self.hotkey_capture = None;
                 self.dialog = None;
                 if kind == Dialog::Note {
-                    self.capture_at = None;
+                    // A pending screenshot has hidden the window; cancelling must
+                    // bring it straight back instead of waiting for the capture
+                    // timer to fire into a dialog that no longer exists.
+                    if self.capture_at.take().is_some() && !self.window_visible {
+                        self.show_main_window(ctx);
+                    }
                     self.form = None;
                     ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
                 }
@@ -3965,7 +4135,7 @@ impl KuaiTie {
                     520.0,
                     p,
                     |ui| {
-                        ui.label("当前资料库已有记录。导入前 KuaiTie 会先在数据目录自动导出当前数据库的 JSON 备份，再以所选备份替换当前数据。原备份和 uTools 文件不会被改写。");
+                        ui.label("将替换当前资料库。导入前会将数据库和图片完整备份到数据目录的 before-import-时间戳 文件夹；如需还原，请退出应用后复制回原位置。原始备份不会被改写。");
                         ui.add_space(8.0);
                         ui.label(RichText::new(&path).size(12.0).color(p.muted));
                         ui.add_space(12.0);
@@ -3995,6 +4165,9 @@ impl KuaiTie {
             let mut close = false;
             let mut edit = false;
             let mut delete = false;
+            // "新建标签" and "clicked outside" both used to set `close`, so a
+            // click anywhere else on the window opened the new-tag dialog.
+            let mut new_tag = false;
             egui::Area::new(egui::Id::new("kuaite-tag-menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
@@ -4010,7 +4183,7 @@ impl KuaiTie {
                             ui.close_menu();
                         }
                         if ui.button("新建标签").clicked() {
-                            close = true;
+                            new_tag = true;
                             ui.close_menu();
                         }
                     });
@@ -4024,18 +4197,22 @@ impl KuaiTie {
                 self.tag_form = self.tag_label(&code);
                 self.tag_edit = Some(code.clone());
                 self.menu_tag = None;
+                self.menu_note = None;
                 self.dialog = Some(Dialog::Tag);
             }
             if delete {
                 self.delete_tag_confirm(&code);
             }
-            if close {
+            if new_tag {
                 self.menu_tag = None;
                 if self.dialog.is_none() {
                     self.tag_edit = None;
                     self.tag_form = String::new();
                     self.dialog = Some(Dialog::Tag);
                 }
+            }
+            if close {
+                self.menu_tag = None;
             }
         }
         if let Some((id, pos)) = self.menu_note.clone() {

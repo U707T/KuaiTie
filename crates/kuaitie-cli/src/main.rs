@@ -71,8 +71,11 @@ fn flag(args: &[String], key: &str) -> Result<Option<String>> {
     }
     Ok(None)
 }
-/// `--json` carries no value, so its duplicate check cannot go through `flag()`;
-/// count both spellings here so `--json --json` is rejected like any other.
+/// `--json` usually carries no value, so its duplicate check cannot go through
+/// `flag()`; count both spellings here so `--json --json` is rejected like any
+/// other option. Rejecting `--json=value` needs the per-command knowledge of
+/// whether that switch takes a value (`export --json <file>` does), so that
+/// check lives in `only_flags` instead of here.
 fn has_once(args: &[String], key: &str) -> Result<bool> {
     let hits = option_hits(args, key);
     if hits > 1 {
@@ -143,13 +146,14 @@ fn data_dir(args: &[String]) -> Result<PathBuf> {
     Ok(data_root(args)?.join("kuaitie.db"))
 }
 /// Read paths never create a database: an empty `--data` is a user error, not a
-/// silent empty library.
+/// silent empty library. The open is read-only so inspection and export can
+/// never migrate, create or otherwise write the user's library.
 fn open_existing(args: &[String]) -> Result<Engine> {
     let db = data_dir(args)?;
     if !db.exists() {
         bail!("数据目录里没有 kuaitie.db：{}", db.display());
     }
-    Engine::open(&db).with_context(|| format!("无法打开数据库 {}", db.display()))
+    Engine::open_read_only(&db).with_context(|| format!("无法打开数据库 {}", db.display()))
 }
 fn target_file(args: &[String], key: &str) -> Result<Option<PathBuf>> {
     match flag(args, key)? {
@@ -171,9 +175,12 @@ fn refuse_overwrite(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Removes only the database files created by the current failed `import`; the
-/// user's existing data and the source backup are never touched.
-fn remove_fresh_db(db: &Path) {
+/// Removes the database files of a failed `import`.
+///
+/// Call this only after `reserve_new_db` succeeded: that exclusive creation is
+/// what proves *this* run created the database. A database that already existed
+/// is never deleted, and the source backup is never touched.
+fn remove_created_db(db: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut name = db.as_os_str().to_os_string();
         name.push(suffix);
@@ -195,25 +202,18 @@ fn is_stale_empty_attachments(entry: &fs::DirEntry) -> bool {
         Err(_) => false,
     }
 }
-/// Core's `export_sqlite` runs `VACUUM INTO <target>` directly, so a failure in
-/// the middle of the vacuum leaves a half-written file behind — and that file
-/// also trips the function's own "target exists" guard on the next attempt. The
-/// CLI therefore vacuums into a sibling temporary name and only renames it into
-/// place once the snapshot is complete. `with_extension` keeps the temporary
-/// file in the same directory, so the rename stays atomic.
-fn export_sqlite_atomic(engine: &Engine, target: &Path) -> Result<()> {
-    let temp = target.with_extension("kuaite-exporting");
-    let _ = fs::remove_file(&temp);
-    if let Err(err) = engine.export_sqlite(&temp) {
-        let _ = fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("无法导出到 {}", target.display()));
+/// Reserves the new database file with `create_new`, which fails instead of
+/// opening when anything already exists at that path. A successful call proves
+/// *this* run created the file, so failure cleanup may delete it; a database
+/// that already existed is never removed.
+fn reserve_new_db(db: &Path) -> Result<()> {
+    match fs::OpenOptions::new().write(true).create_new(true).open(db) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("目标数据目录已有数据库（kuaitie.db）；为保护现有数据，导入只写入新目录");
+        }
+        Err(err) => Err(err).with_context(|| format!("无法创建数据库 {}", db.display())),
     }
-    // `target` is a shared reference (`Copy`), so `display()` below still works.
-    if let Err(err) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("无法重命名到 {}", target.display()));
-    }
-    Ok(())
 }
 fn main() {
     if let Err(e) = run() {
@@ -337,12 +337,15 @@ fn run() -> Result<()> {
                 }
             }
             let start = Instant::now();
-            // The database file is guaranteed to be absent here; anything this
-            // command creates is removed again when the import is rejected.
+            // Exclusive creation: `create_new` fails if any database file is
+            // already there, so this process either owns the new database or
+            // stops before touching anything. Only an owned database is ever
+            // deleted on failure.
+            reserve_new_db(&db)?;
             let mut e = match Engine::open(&db) {
                 Ok(e) => e,
                 Err(err) => {
-                    remove_fresh_db(&db);
+                    remove_created_db(&db);
                     return Err(err).with_context(|| format!("无法创建数据库 {}", db.display()));
                 }
             };
@@ -352,7 +355,7 @@ fn run() -> Result<()> {
                 Ok(r) => r,
                 Err(err) => {
                     drop(e);
-                    remove_fresh_db(&db);
+                    remove_created_db(&db);
                     // `import_file` creates `attachments/` before it validates
                     // and stages blobs. `remove_dir` only removes it when it is
                     // empty, so real attachment data is never deleted here — it
@@ -480,7 +483,10 @@ fn run() -> Result<()> {
                 }
                 (None, Some(target)) => {
                     refuse_overwrite(&target)?;
-                    export_sqlite_atomic(&e, &target)?;
+                    // Core publishes exports atomically (temp file + hard link),
+                    // so no CLI-side staging is needed or wanted here.
+                    e.export_sqlite(&target)
+                        .with_context(|| format!("无法导出到 {}", target.display()))?;
                     println!("已导出 SQLite 快照");
                 }
             }

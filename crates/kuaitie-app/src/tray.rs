@@ -36,8 +36,8 @@ mod imp {
         GetWindowLongPtrW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
         SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
         GWLP_USERDATA, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WM_APP, WM_CANCELMODE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const TRAY_WINDOW_CLASS: &str = "KuaiTieTrayHost";
@@ -102,12 +102,18 @@ mod imp {
         state.ctx.request_repaint();
     }
 
-    unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a TrayProcState> {
+    /// # Safety
+    ///
+    /// The returned pointer is valid only while `GWLP_USERDATA` still holds it:
+    /// the tray thread clears that slot before `Box::from_raw`, and this
+    /// procedure runs on the same thread, so the pointer must not be stored
+    /// beyond the current callback.
+    unsafe fn state_of(hwnd: HWND) -> Option<*const TrayProcState> {
         let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayProcState;
         if raw.is_null() {
             None
         } else {
-            Some(&*raw)
+            Some(raw)
         }
     }
 
@@ -166,13 +172,14 @@ mod imp {
         // delivered straight to this procedure. Hand it to the message loop as
         // a posted message so the icon is re-added from `run`.
         if let Some(state) = state_of(hwnd) {
-            if state.taskbar_created != 0 && msg == state.taskbar_created {
+            if (*state).taskbar_created != 0 && msg == (*state).taskbar_created {
                 PostMessageW(hwnd, TRAY_REBUILD, 0, 0);
                 return 0;
             }
         }
         if msg == TRAY_CALLBACK {
             if let Some(state) = state_of(hwnd) {
+                let state = &*state;
                 // NOTIFYICON_VERSION_4 puts the notification code in the low
                 // word of lParam; older shells put the mouse message there.
                 let event = (lparam as u32) & 0xFFFF;
@@ -200,6 +207,24 @@ mod imp {
         }
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    /// Remove the notification icon for `hwnd`/uID 1.
+    ///
+    /// `Shell_NotifyIconW` may be called from any thread, so shutdown removes
+    /// the icon itself instead of depending on the worker thread reaching the
+    /// end of `run`. If the worker is stuck (for example inside the modal
+    /// `TrackPopupMenu` loop) and is later detached, the icon would otherwise
+    /// stay in the notification area as a dead, unresponsive entry.
+    fn remove_icon(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut nid = empty_nid(hwnd as HWND, std::ptr::null_mut());
+        nid.uFlags = 0;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
         }
     }
 
@@ -404,11 +429,20 @@ mod imp {
         fn drop(&mut self) {
             let _ = self.tx.send(Request::Stop);
             unsafe {
+                // Cancel a menu that is (or is about to be) open: `TrackPopupMenu`
+                // runs its own modal loop inside `tray_proc`, so without this the
+                // worker cannot return to `GetMessageW` to see TRAY_WAKE.
+                let _ = PostMessageW(self.hwnd as HWND, WM_CANCELMODE, 0, 0);
                 let _ = PostMessageW(self.hwnd as HWND, TRAY_WAKE, 0, 0);
             }
             if let Some(join) = self.join.take() {
                 wait_for_shutdown(join, Duration::from_millis(500));
             }
+            // The worker removes the icon at the end of `run`; if it had to be
+            // detached (stuck menu, failed wake, 500 ms timeout) that cleanup
+            // never runs and the notification area keeps a dead icon. Removing
+            // it here is idempotent for the normal path.
+            remove_icon(self.hwnd);
         }
     }
 

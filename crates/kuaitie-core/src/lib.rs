@@ -595,7 +595,7 @@ fn bump_rev(rev: &str) -> String {
         .and_then(|suffix| suffix.strip_prefix("local."))
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
-    format!("{base}+local.{}", counter + 1)
+    format!("{base}+local.{}", counter.wrapping_add(1))
 }
 
 /// Imports the KuaiTie-readable backup, validating references and attachment
@@ -729,7 +729,7 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
     let mut bodies = HashSet::new();
     let mut items = Vec::with_capacity(raw.items.len());
     for i in raw.items {
-        if i.id.is_empty() || i.id.chars().count() > 256 {
+        if i.id.trim().is_empty() || i.id.contains('\u{1f}') || i.id.chars().count() > 256 {
             bail!("条目 ID 长度无效");
         }
         unique_insert(&mut ids, i.id.clone(), "条目 ID")?;
@@ -750,7 +750,8 @@ fn read_backup_parts(json: &Path) -> Result<(Snapshot, HashMap<String, PathBuf>)
         // silently dropped the attachment reference and kept an empty note
         // nobody could find. Refuse it instead of losing data quietly.
         let kind = match i.kind.as_deref() {
-            None | Some("") | Some("text") => "text",
+            None | Some("") | Some("text") if i.image.is_none() => "text",
+            None | Some("") | Some("text") => bail!("文本条目不能带图片引用"),
             Some("image") => "image",
             Some(other) => bail!("未知条目类型 {other}"),
         };
@@ -1159,6 +1160,28 @@ impl Drop for Engine {
 
 #[cfg(feature = "rusqlite")]
 impl Engine {
+    /// CLI inspection must not migrate an older library or create a missing one.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !(2..=SCHEMA_VERSION).contains(&version) {
+            bail!("不支持此数据库版本：{version}，请使用兼容版本打开");
+        }
+        register_search_functions(&conn)?;
+        let root = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(Self {
+            conn,
+            root,
+            ephemeral: false,
+        })
+    }
+
     /// Opens the local database, creating schema on first use.
     pub fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -1216,8 +1239,12 @@ impl Engine {
         }
         // v2 kept an FTS5 table that was written on every mutation but never
         // queried: it duplicated every note body on disk for no benefit.
-        self.drop_dead_fts()?;
-        self.set_version()?;
+        if version < SCHEMA_VERSION {
+            let tx = Tx::begin(&self.conn, "kuaitie_v3")?;
+            self.drop_dead_fts()?;
+            self.set_version()?;
+            tx.commit()?;
+        }
         Ok(())
     }
     fn drop_dead_fts(&self) -> Result<()> {
@@ -1282,7 +1309,7 @@ impl Engine {
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self
             .conn
-            .query_row("SELECT NOT EXISTS(SELECT 1 FROM items)", [], |r| {
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM items UNION ALL SELECT 1 FROM tags UNION ALL SELECT 1 FROM attachments UNION ALL SELECT 1 FROM deleted_items UNION ALL SELECT 1 FROM deleted_tags)", [], |r| {
                 r.get::<_, bool>(0)
             })?)
     }
@@ -1318,7 +1345,8 @@ impl Engine {
         // the user opened that card. Listing the digests costs one directory
         // read, not a full blob read.
         let dir = self.root.join("attachments");
-        if let Ok(entries) = fs::read_dir(&dir) {
+        if self.num("SELECT EXISTS(SELECT 1 FROM attachments)")? != 0 {
+            let entries = fs::read_dir(&dir).context("无法读取附件目录")?;
             let present: HashSet<String> = entries
                 .flatten()
                 .filter(|e| e.path().is_file())
@@ -1394,8 +1422,136 @@ impl Engine {
     /// was wrong: the importer deliberately keeps blobs that no note references
     /// and warns about them, so afterwards "相同图片记录已存在！" fired for an
     /// image the user could not find anywhere in the list.
+    ///
+    /// The write paths use `image_is_used_conn` inside their transaction; this
+    /// unlocked variant remains for read-side callers.
+    #[allow(dead_code)]
     fn image_is_used(&self, digest: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
+        Self::image_is_used_conn(&self.conn, digest)
+    }
+    /// True when the blob file for `digest` is on disk and already holds exactly
+    /// these bytes. Proving that before touching the file is what keeps an
+    /// existing (possibly imported, currently unreferenced) blob from being
+    /// overwritten or, worse, deleted as if this call had created it.
+    fn blob_matches(&self, digest: &str, bytes: &[u8]) -> bool {
+        match fs::read(self.attachment_file(digest)) {
+            Ok(existing) => existing.len() == bytes.len() && sha256(&existing) == digest,
+            Err(_) => false,
+        }
+    }
+    /// Publish `bytes` under `digest` and report whether *this* call created the
+    /// file. Only a created file may be removed again on failure; a pre-existing
+    /// one belongs to the library (or to a writer queued behind the lock).
+    /// Callers must hold the writer lock, so the file and the rows it is paired
+    /// with change together and no interleaved writer can publish or delete the
+    /// same digest between the check and the write.
+    fn blob_publish(&self, digest: &str, bytes: &[u8]) -> Result<bool> {
+        fs::create_dir_all(self.root.join("attachments"))?;
+        let path = self.attachment_file(digest);
+        if path.exists() {
+            if self.blob_matches(digest, bytes) {
+                return Ok(false);
+            }
+            // Same digest means same content: a mismatch is real corruption and
+            // must never be silently overwritten with whatever arrived first.
+            bail!("附件文件已存在且内容不一致：{digest}");
+        }
+        let temp = path.with_extension("adding");
+        if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        Ok(true)
+    }
+    /// Delete a blob the just-committed transaction orphaned. The writer lock is
+    /// re-taken and both tables re-checked first, so a concurrent add that re-used
+    /// this digest either already inserted its row (file stays) or is still
+    /// blocked behind this lock (and will publish the file itself afterwards).
+    ///
+    /// Deliberately returns `()`: it runs *after* the caller's transaction has
+    /// already committed, so a leftover file must not be reported as a failed
+    /// save/delete. Genuine failures are surfaced on stderr instead of by `let _`.
+    fn blob_drop_if_unused(&self, digest: &str) {
+        if digest.is_empty() {
+            return;
+        }
+        let attempt = || -> Result<()> {
+            let tx = Tx::begin(&self.conn, "kuaite_drop_blob")?;
+            let used: i64 = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM items WHERE image_digest=?) + (SELECT COUNT(*) FROM attachments WHERE digest=?)",
+                params![digest, digest],
+                |r| r.get(0),
+            )?;
+            if used == 0 {
+                match fs::remove_file(self.attachment_file(digest)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            tx.commit()
+        };
+        if let Err(err) = attempt() {
+            eprintln!("警告：无法回收未被引用的附件 {digest}：{err:#}");
+        }
+    }
+    /// `(rev, kind, image_digest)` read through the caller's transaction, so the
+    /// decision to drop a blob is taken under the same write lock as the update
+    /// instead of from a snapshot read before it.
+    fn item_state(conn: &Connection, id: &str) -> Result<Option<(String, String, String)>> {
+        Ok(conn
+            .query_row(
+                "SELECT rev,kind,COALESCE(image_digest,'') FROM items WHERE id=?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+    /// Lock-local variants of the probes below. They take the caller's
+    /// transaction so the answer cannot go stale between the check and the write.
+    fn text_exists_conn(
+        conn: &Connection,
+        trimmed: &str,
+        except: Option<&str>,
+    ) -> Result<bool> {
+        let found = match except {
+            Some(id) => conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM items WHERE kind='text' AND trim(content,{SQL_TRIM_SET})=? AND id<>?)"),
+                params![trimmed, id], |r| r.get::<_, bool>(0))?,
+            None => conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM items WHERE kind='text' AND trim(content,{SQL_TRIM_SET})=?)"),
+                params![trimmed], |r| r.get::<_, bool>(0))?,
+        };
+        Ok(found)
+    }
+    fn tag_exists_conn(conn: &Connection, code: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE code=?)",
+            params![code],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+    fn validate_tags_conn(conn: &Connection, tags: &[String]) -> Result<()> {
+        let mut seen = HashSet::new();
+        for tag in tags {
+            if !seen.insert(tag.as_str()) {
+                bail!("标签重复");
+            }
+            if !Self::tag_exists_conn(conn, tag)? {
+                bail!("标签不存在");
+            }
+        }
+        Ok(())
+    }
+    fn item_exists_conn(conn: &Connection, id: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE id=?)",
+            params![id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+    fn image_is_used_conn(conn: &Connection, digest: &str) -> Result<bool> {
+        Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM items WHERE image_digest=?)",
             params![digest],
             |r| r.get::<_, bool>(0),
@@ -1422,23 +1578,66 @@ impl Engine {
         let (snapshot, files) = read_backup_parts(json)?;
         self.replace_from(snapshot, &files)
     }
-    /// Replaces the whole database with a validated snapshot. Blobs are staged
-    /// first, the SQL commit happens second and only then are the staged blobs
-    /// published, so a failure at any step keeps the previous data usable.
+    /// Keep a restorable copy, including unreferenced pictures. Hold the writer
+    /// lock across backup and replacement so both refer to the same database.
+    pub fn import_protected(&mut self, json: &Path, backup: &Path) -> Result<ImportReport> {
+        let (snapshot, files) = read_backup_parts(json)?;
+        let tx = Tx::begin(&self.conn, "kuaitie_protected")?;
+        if !self.is_empty()? {
+            let pending = backup.with_extension("partial");
+            fs::create_dir(&pending).context("无法创建导入前备份目录")?;
+            let copied = (|| -> Result<()> {
+                let blobs = pending.join("attachments");
+                fs::create_dir(&blobs)?;
+                // VACUUM INTO needs its own connection outside the write transaction.
+                let reader = Self::open_read_only(&self.root.join("kuaitie.db"))?;
+                reader.export_sqlite(&pending.join("kuaitie.db"))?;
+                let mut stmt = self.conn.prepare("SELECT digest FROM attachments")?;
+                for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    let digest = row?;
+                    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        bail!("无法备份：附件摘要无效");
+                    }
+                    fs::write(blobs.join(&digest), self.attachment_bytes(&digest)?)?;
+                }
+                fs::rename(&pending, backup).context("无法完成导入前备份")
+            })();
+            if let Err(err) = copied {
+                let _ = fs::remove_dir_all(&pending);
+                return Err(err);
+            }
+        }
+        let mut published = Vec::new();
+        let report = self.replace_from_inner(snapshot, &files, &mut published)?;
+        if let Err(err) = tx.commit() {
+            // The outermost COMMIT rolled the whole replacement back, so the
+            // blobs published here are referenced by nothing; remove them.
+            for path in published {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+        Ok(report)
+    }
+    /// Publish immutable blobs under the writer lock before committing any rows.
     fn replace_from(
         &self,
         snapshot: Snapshot,
         files: &HashMap<String, PathBuf>,
     ) -> Result<ImportReport> {
-        let previous = self.snapshot()?;
+        let mut published = Vec::new();
+        self.replace_from_inner(snapshot, files, &mut published)
+    }
+    fn replace_from_inner(
+        &self,
+        snapshot: Snapshot,
+        files: &HashMap<String, PathBuf>,
+        published: &mut Vec<PathBuf>,
+    ) -> Result<ImportReport> {
+        let tx = Tx::begin(&self.conn, "kuaitie_replace")?;
         let dir = self.root.join("attachments");
         fs::create_dir_all(&dir)?;
-        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut published: Vec<PathBuf> = Vec::new();
-        // Staging runs before the SQL transaction, so every early return in this
-        // loop used to leave its already-written `<digest>.importing` files (up
-        // to 10 MB each) in the attachment directory with nothing to clean them.
-        let staged_result = (|| -> Result<()> {
+        let staged_result = (|| -> Result<Counts> {
             for a in &snapshot.attachments {
                 let source = files
                     .get(&a.digest)
@@ -1455,45 +1654,30 @@ impl Engine {
                         bail!("已有附件与备份摘要不一致，停止导入并保留原数据");
                     }
                 } else {
-                    let temp = dir.join(format!("{}.importing", a.digest));
-                    fs::write(&temp, &bytes)?;
-                    staged.push((temp, dest));
-                }
-            }
-            Ok(())
-        })();
-        if let Err(err) = staged_result {
-            for (temp, _) in &staged {
-                let _ = fs::remove_file(temp);
-            }
-            return Err(err);
-        }
-        let imported = self.import_rows(&snapshot);
-        if let Err(err) = imported {
-            for (temp, _) in &staged {
-                let _ = fs::remove_file(temp);
-            }
-            return Err(err);
-        }
-        for (temp, dest) in &staged {
-            if let Err(err) = fs::rename(temp, dest) {
-                for done in &published {
-                    let _ = fs::remove_file(done);
-                }
-                for (temp, _) in &staged {
-                    let _ = fs::remove_file(temp);
-                }
-                let rollback = self.restore_snapshot(&previous);
-                return Err(anyhow!(
-                    "发布附件失败：{err}；回滚{}",
-                    if rollback.is_ok() {
-                        "成功"
-                    } else {
-                        "未完成，请使用导入前备份"
+                    Self::publish(&dest, false, |temp| Ok(fs::write(temp, &bytes)?))?;
+                    if !self.attachment_exists(&a.digest)? {
+                        published.push(dest);
                     }
-                ));
+                }
             }
-            published.push(dest.clone());
+            self.import_rows(&snapshot)?;
+            self.integrity_check()?;
+            self.counts()
+        })();
+        let counts = match staged_result {
+            Ok(counts) => counts,
+            Err(err) => {
+                for path in published.drain(..) {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = tx.commit() {
+            for path in published.drain(..) {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
         }
         let referenced: HashSet<&str> = snapshot
             .items
@@ -1509,10 +1693,7 @@ impl Engine {
         if !snapshot.deleted_items.is_empty() || !snapshot.deleted_tags.is_empty() {
             warnings.push("原备份的删除墓碑已保留在独立历史表里，不作为存活条目展示".into());
         }
-        Ok(ImportReport {
-            counts: self.counts()?,
-            warnings,
-        })
+        Ok(ImportReport { counts, warnings })
     }
     fn import_rows(&self, snapshot: &Snapshot) -> Result<()> {
         let tx = Tx::begin(&self.conn, "kuaite_import")?;
@@ -1520,6 +1701,7 @@ impl Engine {
         tx.execute("INSERT INTO meta(key,value) VALUES('imported_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![now_ms().to_string()])?;
         tx.commit()
     }
+    #[cfg(test)]
     fn restore_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         let tx = Tx::begin(&self.conn, "kuaite_restore")?;
         write_snapshot(tx.connection(), snapshot)?;
@@ -1730,20 +1912,76 @@ impl Engine {
         Ok(n as usize)
     }
     pub fn export_json(&self, path: &Path) -> Result<()> {
-        let temp = path.with_extension("kuaite-exporting");
-        fs::write(&temp, serde_json::to_vec(&self.snapshot()?)?)?;
-        fs::rename(&temp, path)?;
-        Ok(())
+        self.export_json_impl(path, false)
+    }
+    /// Replace an existing target. Only the desktop "save as" dialog uses this,
+    /// after it has already asked the user to confirm overwriting.
+    pub fn export_json_overwrite(&self, path: &Path) -> Result<()> {
+        self.export_json_impl(path, true)
+    }
+    fn export_json_impl(&self, path: &Path, overwrite: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let snapshot = self.snapshot()?;
+        tx.commit()?;
+        Self::publish(path, overwrite, |temp| {
+            fs::write(temp, serde_json::to_vec(&snapshot)?)?;
+            Ok(())
+        })
     }
     pub fn export_sqlite(&self, path: &Path) -> Result<()> {
-        if path.exists() {
+        self.export_sqlite_impl(path, false)
+    }
+    pub fn export_sqlite_overwrite(&self, path: &Path) -> Result<()> {
+        self.export_sqlite_impl(path, true)
+    }
+    fn export_sqlite_impl(&self, path: &Path, overwrite: bool) -> Result<()> {
+        Self::publish(path, overwrite, |temp| {
+            let name = temp.to_str().context("导出路径不是有效的 Unicode")?;
+            self.conn.execute("VACUUM INTO ?1", params![name])?;
+            Ok(())
+        })
+    }
+    fn publish(
+        path: &Path,
+        overwrite: bool,
+        write: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if !overwrite && path.try_exists()? {
             bail!("导出目标已存在，请选择新文件名");
         }
-        self.conn.execute(
-            "VACUUM INTO ?1",
-            params![path.to_string_lossy().to_string()],
-        )?;
-        Ok(())
+        if overwrite && path.is_dir() {
+            bail!("导出目标是一个目录，无法覆盖");
+        }
+        let parent = path.parent().context("导出路径无效")?;
+        // Do not create the temporary file here: `VACUUM INTO` refuses to write
+        // to an existing path. Pick a unique sibling instead, and let `write`
+        // create it exactly once.
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp = loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".kt-{}-{}-{}.tmp",
+                std::process::id(),
+                now_ms(),
+                seq
+            ));
+            if !candidate.try_exists()? {
+                break candidate;
+            }
+        };
+        let result = write(&temp).and_then(|_| {
+            if overwrite {
+                // The save dialog already confirmed replacing the target, and
+                // rename replaces it atomically instead of truncating in place.
+                fs::rename(&temp, path).context("无法写入导出目标")
+            } else {
+                // Windows rename replaces existing files; hard_link never does.
+                fs::hard_link(&temp, path)
+                    .context("无法发布文件，请确认目标不存在且磁盘支持硬链接")
+            }
+        });
+        let _ = fs::remove_file(temp);
+        result
     }
     pub fn get_item(&self, id: &str) -> Result<Option<Item>> {
         let found = {
@@ -1779,16 +2017,13 @@ impl Engine {
     /// Duplicate detection for text notes. The probe is already Rust-trimmed and
     /// SQLite compares against the same character set, which is what the
     /// original plugin's `content.trim() === trimmed` check did.
+    ///
+    /// The write paths must not use this: it reads on the plain connection, so
+    /// the answer can go stale before the insert/update takes the writer lock.
+    /// They call `text_exists_conn` inside their transaction instead.
+    #[allow(dead_code)]
     fn text_exists(&self, trimmed: &str, except: Option<&str>) -> Result<bool> {
-        let found = match except {
-            Some(id) => self.conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM items WHERE kind='text' AND trim(content,{SQL_TRIM_SET})=? AND id<>?)"),
-                params![trimmed, id], |r| r.get::<_, bool>(0))?,
-            None => self.conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM items WHERE kind='text' AND trim(content,{SQL_TRIM_SET})=?)"),
-                params![trimmed], |r| r.get::<_, bool>(0))?,
-        };
-        Ok(found)
+        Self::text_exists_conn(&self.conn, trimmed, except)
     }
     pub fn tags_with_counts(&self) -> Result<Vec<(Tag, i64)>> {
         Ok(self.conn.prepare("SELECT t.code,t.name,t.explain,t.icon,t.rev,COUNT(it.item_id) FROM tags t LEFT JOIN item_tags it ON it.tag_code=t.code GROUP BY t.code ORDER BY t.name")?
@@ -1928,18 +2163,24 @@ impl Engine {
         if trimmed.is_empty() {
             bail!("内容为空");
         }
-        if self.text_exists(trimmed, None)? {
-            bail!("相同内容记录已存在！");
-        }
-        self.validate_tags(tags)?;
+        // Not checked here: `validate_tags_conn` below runs inside the lock. Doing
+        // it twice would only widen the window between check and write.
         let remark = remark.trim();
         let content_type = if code_lang.is_empty() { "" } else { "code" };
         let ms = now_ms();
+        let tx = Tx::begin(&self.conn, "kuaite_add_text")?;
+        // Both the duplicate probe and the id allocation run under the writer
+        // lock; doing them before `BEGIN IMMEDIATE` let a second writer (the CLI
+        // or a second app instance) insert the same body or the same
+        // millisecond id between the check and the insert.
+        if Self::text_exists_conn(&tx, trimmed, None)? {
+            bail!("相同内容记录已存在！");
+        }
+        Self::validate_tags_conn(&tx, tags)?;
         let mut id = format!("collection/collect/{ms}");
-        while self.item_brief(&id)?.is_some() {
+        while Self::item_exists_conn(&tx, &id)? {
             id.push('x');
         }
-        let tx = Tx::begin(&self.conn, "kuaite_add_text")?;
         tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'text',?,?,?,?,?,'1-local',NULL,'',0)",
             params![id, content, remark, content_type, code_lang, ms])?;
         for (rank, tag) in tags.iter().enumerate() {
@@ -1971,34 +2212,39 @@ impl Engine {
         tags: &[String],
         code_lang: &str,
     ) -> Result<Item> {
-        let old = self.get_item(id)?.ok_or_else(|| anyhow!("记录不存在"))?;
         let trimmed = content.trim();
         if trimmed.is_empty() {
             bail!("内容为空");
         }
-        if self.text_exists(trimmed, Some(id))? {
-            bail!("相同内容记录已存在！");
-        }
-        self.validate_tags(tags)?;
         let remark = remark.trim();
         let content_type = if code_lang.is_empty() { "" } else { "code" };
-        let rev = bump_rev(&old.rev);
         let tx = Tx::begin(&self.conn, "kuaite_update_item")?;
+        // Re-read and re-check under the write lock: an unlocked read is already
+        // stale if another writer (the CLI or a second instance) committed in
+        // between, and the rev this edit is based on must be the stored one.
+        let (rev_before, kind_now, digest_now) =
+            Self::item_state(&tx, id)?.ok_or_else(|| anyhow!("记录不存在"))?;
+        if Self::text_exists_conn(&tx, trimmed, Some(id))? {
+            bail!("相同内容记录已存在！");
+        }
+        Self::validate_tags_conn(&tx, tags)?;
+        let rev = bump_rev(&rev_before);
         tx.execute("UPDATE items SET kind='text',content=?,remark=?,content_type=?,code_lang=?,rev=?,image_digest=NULL,image_mime='',image_bytes=0 WHERE id=?",
             params![content, remark, content_type, code_lang, rev, id])?;
+        // Converting an image note to text removes its reference; the
+        // `attachments` row may only go when no other note still shows the same
+        // picture. The count is taken inside this transaction, and the file is
+        // removed afterwards under a re-validated lock (`blob_drop_if_unused`).
         let mut drop_digest: Option<String> = None;
-        if old.kind == "image" && !old.image_digest.is_empty() {
+        if kind_now == "image" && !digest_now.is_empty() {
             let shared: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM items WHERE image_digest=?",
-                params![old.image_digest],
+                params![digest_now],
                 |r| r.get(0),
             )?;
             if shared == 0 {
-                tx.execute(
-                    "DELETE FROM attachments WHERE digest=?",
-                    params![old.image_digest],
-                )?;
-                drop_digest = Some(old.image_digest.clone());
+                tx.execute("DELETE FROM attachments WHERE digest=?", params![digest_now])?;
+                drop_digest = Some(digest_now.clone());
             }
         }
         tx.execute("DELETE FROM item_tags WHERE item_id=?", params![id])?;
@@ -2008,10 +2254,9 @@ impl Engine {
                 params![id, tag, rank as i64],
             )?;
         }
-        // No blob is written by a text edit, so nothing to clean up on failure.
         tx.commit()?;
         if let Some(digest) = drop_digest {
-            let _ = fs::remove_file(self.attachment_file(&digest));
+            self.blob_drop_if_unused(&digest);
         }
         self.get_item(id)?.ok_or_else(|| anyhow!("编辑记录丢失"))
     }
@@ -2026,7 +2271,6 @@ impl Engine {
         remark: &str,
         tags: &[String],
     ) -> Result<Item> {
-        let old = self.get_item(id)?.ok_or_else(|| anyhow!("记录不存在"))?;
         if !valid_mime(mime) {
             bail!("只支持 png、jpg 图片文件");
         }
@@ -2046,42 +2290,41 @@ impl Engine {
         if tags.is_empty() && remark.is_empty() {
             bail!("需要标签或备注，以便搜索记录的图片");
         }
-        self.validate_tags(tags)?;
         let digest = sha256(bytes);
-        let same = old.kind == "image" && old.image_digest == digest;
-        if !same && self.image_is_used(&digest)? {
-            bail!("相同图片记录已存在！");
-        }
-        let mut new_blob: Option<PathBuf> = None;
-        if !same {
-            fs::create_dir_all(self.root.join("attachments"))?;
-            let path = self.attachment_file(&digest);
-            let temp = path.with_extension("adding");
-            // An orphan blob left by an earlier import may already be on disk;
-            // in that case only the `attachments` row is missing, so do not
-            // rewrite (or later delete) a file that is still the same bytes.
-            if !path.exists() {
-                if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
-                    let _ = fs::remove_file(&temp);
-                    return Err(err.into());
-                }
-                new_blob = Some(path);
-            }
-        }
-        let rev = bump_rev(&old.rev);
+        // Open the writer transaction before any decision: the duplicate probe,
+        // the blob publication and the choice of blob to drop must all be taken
+        // under the same lock, otherwise two writers can pass the same check.
         let tx = match Tx::begin(&self.conn, "kuaite_update_image") {
             Ok(tx) => tx,
-            Err(err) => {
-                if let Some(path) = new_blob.take() {
-                    let _ = fs::remove_file(path);
-                }
-                return Err(err);
+            Err(err) => return Err(err),
+        };
+        let (rev_before, kind_now, digest_now) =
+            Self::item_state(&tx, id)?.ok_or_else(|| anyhow!("记录不存在"))?;
+        if kind_now != "image" && kind_now != "text" {
+            bail!("记录类型无效");
+        }
+        Self::validate_tags_conn(&tx, tags)?;
+        let same = kind_now == "image" && digest_now == digest;
+        if !same && Self::image_is_used_conn(&tx, &digest)? {
+            bail!("相同图片记录已存在！");
+        }
+        // Publishing inside the lock also covers a blob an earlier import left
+        // unreferenced: `blob_publish` verifies the existing bytes and reports
+        // whether this call created the file, and only a created file is removed
+        // again on failure.
+        let created = if same {
+            false
+        } else {
+            match self.blob_publish(&digest, bytes) {
+                Ok(created) => created,
+                Err(err) => return Err(err),
             }
         };
+        let rev = bump_rev(&rev_before);
         let mut drop_digest: Option<String> = None;
         let result = (|| -> Result<()> {
             if !same {
-                tx.execute("INSERT OR IGNORE INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
+                tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local') ON CONFLICT(digest) DO UPDATE SET mime=excluded.mime,bytes=excluded.bytes,sha256=excluded.sha256",
                     params![digest, mime, bytes.len() as i64, digest])?;
             }
             tx.execute("UPDATE items SET kind='image',content='',remark=?,content_type='',code_lang='',rev=?,image_digest=?,image_mime=?,image_bytes=? WHERE id=?",
@@ -2093,37 +2336,38 @@ impl Engine {
                     params![id, tag, rank as i64],
                 )?;
             }
-            if old.kind == "image" && !same && !old.image_digest.is_empty() {
+            if kind_now == "image" && !same && !digest_now.is_empty() {
+                // Only drop the remote row+file when nothing else points at it.
                 let shared: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM items WHERE image_digest=?",
-                    params![old.image_digest],
+                    params![digest_now],
                     |r| r.get(0),
                 )?;
                 if shared == 0 {
-                    tx.execute(
-                        "DELETE FROM attachments WHERE digest=?",
-                        params![old.image_digest],
-                    )?;
-                    drop_digest = Some(old.image_digest.clone());
+                    tx.execute("DELETE FROM attachments WHERE digest=?", params![digest_now])?;
+                    drop_digest = Some(digest_now.clone());
                 }
             }
             Ok(())
         })();
         if let Err(err) = result {
             drop(tx);
-            if let Some(path) = new_blob.take() {
-                let _ = fs::remove_file(path);
+            // Re-confirm under a fresh lock: another writer may have registered
+            // this digest after our rollback released it, and then the file is
+            // live and must not be deleted.
+            if created {
+                self.blob_drop_if_unused(&digest);
             }
             return Err(err);
         }
         if let Err(err) = tx.commit() {
-            if let Some(path) = new_blob.take() {
-                let _ = fs::remove_file(path);
+            if created {
+                self.blob_drop_if_unused(&digest);
             }
             return Err(err);
         }
         if let Some(digest) = drop_digest {
-            let _ = fs::remove_file(self.attachment_file(&digest));
+            self.blob_drop_if_unused(&digest);
         }
         self.get_item(id)?.ok_or_else(|| anyhow!("编辑记录丢失"))
     }
@@ -2131,16 +2375,19 @@ impl Engine {
     /// pin lists once from the pre-delete state so deleting several notes at a
     /// time can never resurrect an id.
     pub fn delete_items(&self, ids: &[String]) -> Result<usize> {
-        let pin_rows: Vec<(String, String)> = self
-            .conn
-            .prepare("SELECT tag_code,item_ids FROM tag_pins")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let pins: Vec<(String, Vec<String>)> = pin_rows
-            .into_iter()
-            .map(|(code, ids)| (code, split_pin(&ids)))
-            .collect();
         let tx = Tx::begin(&self.conn, "kuaite_delete_items")?;
+        // Read the pin lists inside the write lock: rewriting them from a
+        // pre-lock snapshot would resurrect ids that another writer pinned in
+        // between, or clobber a pin set it just stored.
+        let pins: Vec<(String, Vec<String>)> = {
+            let mut stmt = tx.prepare("SELECT tag_code,item_ids FROM tag_pins")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.map(|row| {
+                let (code, ids) = row?;
+                Ok((code, split_pin(&ids)))
+            })
+            .collect::<Result<Vec<_>>>()?
+        };
         let mut removed: HashSet<String> = HashSet::new();
         let mut removed_attachments: Vec<String> = Vec::new();
         let mut count = 0usize;
@@ -2148,7 +2395,8 @@ impl Engine {
             if removed.contains(id.as_str()) {
                 continue;
             }
-            let Some((kind, digest)) = self.item_brief(id)? else {
+            let state = Self::item_state(&tx, id)?;
+            let Some((_, kind, digest)) = state else {
                 continue;
             };
             tx.execute("DELETE FROM items WHERE id=?", params![id])?;
@@ -2191,7 +2439,10 @@ impl Engine {
         }
         tx.commit()?;
         for digest in removed_attachments {
-            let _ = fs::remove_file(self.attachment_file(&digest));
+            // Second confirmation under a fresh lock: a concurrent add may have
+            // re-registered this digest right after the commit, in which case the
+            // file is live again and must survive.
+            self.blob_drop_if_unused(&digest);
         }
         Ok(count)
     }
@@ -2386,54 +2637,33 @@ impl Engine {
         if tags.is_empty() && remark.is_empty() {
             bail!("需要标签或备注，以便搜索记录的图片");
         }
-        self.validate_tags(tags)?;
         let digest = sha256(bytes);
-        if self.image_is_used(&digest)? {
+        let ms = now_ms();
+        let tx = Tx::begin(&self.conn, "kuaite_add_image")?;
+        // Duplicate probe, id allocation and blob publication all happen under
+        // the writer lock. Publishing before it would let two writers race on the
+        // same digest: one could delete the file the other just committed.
+        if Self::image_is_used_conn(&tx, &digest)? {
             bail!("相同图片记录已存在！");
         }
-        fs::create_dir_all(self.root.join("attachments"))?;
-        let path = self.attachment_file(&digest);
-        let temp = path.with_extension("adding");
-        let reused = self.attachment_exists(&digest)?;
-        if reused {
-            // The importer keeps unreferenced blobs on purpose, so this file can
-            // already exist while no note points at it. Reuse it instead of
-            // failing on the primary key.
-            if !path.exists() {
-                if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
-                    let _ = fs::remove_file(&temp);
-                    return Err(err.into());
-                }
-            }
-        } else {
-            // A failed write/rename leaves the partial file behind; clean it up on
-            // every early exit instead of leaking up to 10 MB per attempt.
-            if let Err(err) = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &path)) {
-                let _ = fs::remove_file(&temp);
-                return Err(err.into());
-            }
-        }
-        let ms = now_ms();
+        Self::validate_tags_conn(&tx, tags)?;
         let mut id = format!("collection/collect/{ms}");
-        while self.item_brief(&id)?.is_some() {
+        while Self::item_exists_conn(&tx, &id)? {
             id.push('x');
         }
-        let tx = match Tx::begin(&self.conn, "kuaite_add_image") {
-            Ok(tx) => tx,
+        // `blob_publish` reports whether this call created the file. An orphan
+        // blob the importer kept on purpose is verified and reused, and only a
+        // file created here may be removed again if the SQL side fails.
+        let created = match self.blob_publish(&digest, bytes) {
+            Ok(created) => created,
             Err(err) => {
-                if !reused {
-                    let _ = fs::remove_file(&path);
-                }
+                drop(tx);
                 return Err(err);
             }
         };
         let result = (|| -> Result<()> {
-            if !reused {
-                tx.execute(
-                    "INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local')",
-                    params![digest, mime, bytes.len() as i64, digest],
-                )?;
-            }
+            tx.execute("INSERT INTO attachments(digest,mime,bytes,sha256,rev) VALUES(?,?,?,?,'1-local') ON CONFLICT(digest) DO UPDATE SET mime=excluded.mime,bytes=excluded.bytes,sha256=excluded.sha256",
+                params![digest, mime, bytes.len() as i64, digest])?;
             tx.execute("INSERT INTO items(id,kind,content,remark,content_type,code_lang,created_ms,rev,image_digest,image_mime,image_bytes) VALUES(?,'image','',?,'','',?,'1-local',?,?,?)",
                 params![id, remark, ms, digest, mime, bytes.len() as i64])?;
             for (rank, tag) in tags.iter().enumerate() {
@@ -2446,16 +2676,20 @@ impl Engine {
         })();
         if let Err(err) = result {
             drop(tx);
-            if !reused {
-                let _ = fs::remove_file(&path);
+            // Rollback released the lock, so re-confirm under a fresh one: a
+            // writer that re-used this digest may already have registered a row
+            // and must keep the file.
+            if created {
+                self.blob_drop_if_unused(&digest);
             }
             return Err(err);
         }
         if let Err(err) = tx.commit() {
-            // The transaction rolled back, so the freshly published blob is not
-            // referenced by anything; drop it instead of leaving an orphan.
-            if !reused {
-                let _ = fs::remove_file(&path);
+            // The transaction rolled back, so a blob created here is referenced
+            // by nothing. Re-confirm under a fresh lock before deleting, so a
+            // writer that re-used the same digest in between keeps its file.
+            if created {
+                self.blob_drop_if_unused(&digest);
             }
             return Err(err);
         }
@@ -2723,6 +2957,57 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
+    fn protected_import_backs_up_database_and_attachments_before_replacing() {
+        let dir = std::env::temp_dir().join(format!("kuaite-protected-import-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("incoming.json");
+        let doc = serde_json::json!({
+            "format": "utools-collection-backup",
+            "formatVersion": 1,
+            "tags": [],
+            "items": [{
+                "id": "collection/collect/incoming",
+                "type": "text",
+                "content": "incoming note",
+                "createdMs": 42,
+                "tags": []
+            }],
+            "usage": [],
+            "attachments": [],
+            "deleted": {}
+        });
+        fs::write(&source, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut e = Engine::open(&data.join("kuaitie.db")).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nbefore-import-image";
+        let old = e
+            .add_image_bytes(png, "image/png", "旧图片", &[])
+            .unwrap();
+        let backup = dir.join("before-import-test");
+        let report = e.import_protected(&source, &backup).unwrap();
+        assert_eq!(report.counts.items, 1);
+        assert_eq!(e.query("incoming", "", 10).unwrap().len(), 1);
+
+        let backup_db = backup.join("kuaitie.db");
+        assert!(backup_db.is_file());
+        assert!(backup.join("attachments").join(&old.image_digest).is_file());
+        let old_engine = Engine::open_read_only(&backup_db).unwrap();
+        assert_eq!(
+            old_engine.attachment_bytes(&old.image_digest).unwrap(),
+            png.to_vec()
+        );
+        assert_eq!(
+            old_engine.get_item(&old.id).unwrap().unwrap().remark,
+            "旧图片"
+        );
+        old_engine.integrity_check().unwrap();
+        drop(old_engine);
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn malformed_references_and_path_traversal_are_rejected_before_writes() {
         let dir = std::env::temp_dir().join(format!("kuaite-reject-test-{}", now_ms()));
         fs::create_dir_all(&dir).unwrap();
@@ -2939,5 +3224,215 @@ mod tests {
         let a = e.add_text("bodyonly", "remarkonly", &[], "").unwrap();
         assert!(e.query("remarkonlybodyonly", "", 10).unwrap().is_empty());
         assert_eq!(e.query("remarkonly bodyonly", "", 10).unwrap()[0].id, a.id);
+    }
+
+    /// Builds a v2-shaped library: the current tables plus the v2-only FTS
+    /// table that v3 drops.
+    fn write_v2_library(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        // v2 shipped `fts_items` (an FTS5 table) and v3 drops it by name. A
+        // plain table exercises the same migration without requiring FTS5.
+        let fts = "CREATE TABLE fts_items(item_id TEXT,content TEXT,remark TEXT)";
+        conn.execute_batch(fts).unwrap();
+        conn.execute(
+            "INSERT INTO items(id,kind,content,remark,created_ms) VALUES(?,?,?,?,?)",
+            params!["legacy", "text", "old body", "", 1i64],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version=2").unwrap();
+    }
+
+    fn db_user_version(db: &Path) -> i64 {
+        let conn = Connection::open(db).unwrap();
+        let sql = "PRAGMA user_version";
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn db_table_count(db: &Path, name: &str) -> i64 {
+        let conn = Connection::open(db).unwrap();
+        let sql = format!("SELECT COUNT(*) FROM sqlite_master WHERE name='{name}'");
+        conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The deferred foreign key on `items.image_digest` is only evaluated when
+    /// the transaction commits, and SQLite keeps the transaction open when that
+    /// check fails. `Tx::commit` therefore has to roll back: otherwise every
+    /// later write degrades to a SAVEPOINT inside a transaction that never
+    /// commits, and the process exits with the user's edits discarded.
+    #[test]
+    fn deferred_foreign_key_failure_rolls_back_and_keeps_writes_working() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-fk-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("k.db");
+        let kept_id;
+        {
+            let e = Engine::open(&db_path).unwrap();
+            let tag = e.add_tag("回滚").unwrap();
+            let item = e.add_text("kept", "", &[tag.code.clone()], "").unwrap();
+            kept_id = item.id.clone();
+            // Keep the stored note but point it at an attachment that is
+            // absent: only the deferred key notices, and only at COMMIT.
+            let mut broken_item = e.get_item(&kept_id).unwrap().unwrap();
+            broken_item.kind = "image".into();
+            broken_item.image_digest = "0".repeat(64);
+            broken_item.image_mime = "image/png".into();
+            broken_item.image_bytes = 1;
+            broken_item.tags.clear();
+            let mut broken = e.snapshot().unwrap();
+            broken.items = vec![broken_item];
+            broken.tags.clear();
+            broken.attachments.clear();
+            broken.usage.clear();
+            broken.pins.clear();
+            broken.deleted_items.clear();
+            broken.deleted_tags.clear();
+            let err = e.restore_snapshot(&broken).unwrap_err();
+            assert!(format!("{err:#}").to_lowercase().contains("foreign key"));
+            // The failed commit must not leave a transaction behind.
+            assert!(e.conn.is_autocommit(), "提交失败后仍停在事务里");
+            assert_eq!(e.counts().unwrap().items, 1, "回滚后原记录还在");
+            assert_eq!(e.get_item(&kept_id).unwrap().unwrap().kind, "text");
+            e.add_text("after rollback", "", &[], "").unwrap();
+            assert!(e.conn.is_autocommit(), "后续写入不应留在事务里");
+        }
+        // Reopening proves the post-rollback write really reached the file.
+        let e = Engine::open(&db_path).unwrap();
+        assert_eq!(e.counts().unwrap().items, 2);
+        assert!(e.get_item(&kept_id).unwrap().is_some());
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A v2 library must be readable without being rewritten: the read-only view
+    /// backs the pre-import backup, and upgrading the file there would change a
+    /// library the user never asked to migrate.
+    #[test]
+    fn v2_library_opens_read_only_without_changing_its_version() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-v2-read-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v2.db");
+        write_v2_library(&db_path);
+        {
+            let ro = Engine::open_read_only(&db_path).unwrap();
+            assert_eq!(ro.counts().unwrap().items, 1);
+            assert_eq!(ro.query("old", "", 10).unwrap().len(), 1);
+            ro.integrity_check().unwrap();
+        }
+        assert_eq!(db_user_version(&db_path), 2, "只读打开不得升级版本");
+        assert_eq!(db_table_count(&db_path, "fts_items"), 1, "只读打开不得迁移");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a v2 library for writing migrates it to v3 and drops the
+    /// write-only FTS table, so every body stops being stored twice.
+    #[test]
+    fn opening_a_v2_library_migrates_it_to_v3() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-v2-migrate-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v2.db");
+        write_v2_library(&db_path);
+        {
+            let e = Engine::open(&db_path).unwrap();
+            assert_eq!(e.counts().unwrap().items, 1);
+            assert_eq!(e.query("old", "", 10).unwrap().len(), 1);
+            e.integrity_check().unwrap();
+        }
+        assert_eq!(db_user_version(&db_path), SCHEMA_VERSION);
+        assert_eq!(db_table_count(&db_path, "fts_items"), 0, "v3 应删 fts");
+        // Reopening a v3 library is a no-op and keeps the data.
+        let e = Engine::open(&db_path).unwrap();
+        assert_eq!(e.counts().unwrap().items, 1);
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Exports stage into a hidden temp file and link it into place, so they can
+    /// never overwrite an existing file — including the legacy
+    /// `<name>.kuaite-exporting` staging path, which used to be written blindly.
+    #[test]
+    fn export_never_overwrites_and_leaves_no_staging_file() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-export-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let e = Engine::open(&dir.join("k.db")).unwrap();
+        e.add_text("export body", "", &[], "").unwrap();
+        // The old staging name must not be reused, let alone clobbered.
+        let decoy = dir.join("snapshot.kuaite-exporting");
+        fs::write(&decoy, b"user data").unwrap();
+        let out = dir.join("snapshot.json");
+        e.export_json(&out).unwrap();
+        assert!(out.is_file());
+        let before = fs::read(&out).unwrap();
+        let err = e.export_json(&out).unwrap_err();
+        assert!(format!("{err:#}").contains("已存在"), "重复导出必须被拒绝");
+        assert_eq!(fs::read(&out).unwrap(), before);
+        assert_eq!(fs::read(&decoy).unwrap(), b"user data".to_vec());
+        let sqlite_out = dir.join("snapshot.sqlite");
+        e.export_sqlite(&sqlite_out).unwrap();
+        let copy = Connection::open(&sqlite_out).unwrap();
+        let rows: i64 = copy.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        let version: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(copy);
+        let mut staging: Vec<String> = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            if name.starts_with(".kt-") || name.ends_with(".tmp") {
+                staging.push(name);
+            }
+        }
+        assert!(staging.is_empty(), "导出留下临时文件：{staging:?}");
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A declared `contentType` is not proof of the bytes: import requires the
+    /// same magic bytes the local add-image path requires, so a blob labelled
+    /// PNG can no longer poison every later decode.
+    #[test]
+    fn import_requires_magic_bytes_that_match_the_declared_image_type() {
+        let dir = std::env::temp_dir().join(format!("kuaitie-magic-{}", now_ms()));
+        let bdir = dir.join("backup");
+        fs::create_dir_all(&bdir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nmagic-check-png";
+        let jpeg = b"\xff\xd8\xff\xe0magic-check-jpeg";
+        fs::write(bdir.join("shot.png"), png).unwrap();
+        fs::write(bdir.join("shot.jpg"), jpeg).unwrap();
+        let doc = |file: &str, mime: &str, bytes: &[u8]| {
+            serde_json::json!({
+                "format": "utools-collection-backup",
+                "formatVersion": 1,
+                "tags": [],
+                "items": [],
+                "usage": [],
+                "attachments": [{
+                    "digest": "md5-AQEBAQEBAQEBAQEBAQEBAQ==",
+                    "contentType": mime,
+                    "length": bytes.len(),
+                    "file": file,
+                    "sha256": sha256(bytes),
+                }],
+                "deleted": {},
+            })
+        };
+        // A PNG file cannot pass as JPEG, and a JPEG file cannot pass as PNG.
+        let wrong_type = doc("shot.png", "image/jpeg", png);
+        let p = bdir.join("wrong-type.json");
+        fs::write(&p, serde_json::to_vec(&wrong_type).unwrap()).unwrap();
+        assert!(read_legacy_backup(&p).is_err(), "PNG 声明为 JPEG 必须拒绝");
+        let wrong_bytes = doc("shot.jpg", "image/png", jpeg);
+        let p = bdir.join("wrong-bytes.json");
+        fs::write(&p, serde_json::to_vec(&wrong_bytes).unwrap()).unwrap();
+        assert!(read_legacy_backup(&p).is_err(), "JPEG 声明为 PNG 必须拒绝");
+        // The `image/jpg` spelling the original plugin also exported stays valid.
+        let ok = doc("shot.jpg", "image/jpg", jpeg);
+        let p = bdir.join("ok.json");
+        fs::write(&p, serde_json::to_vec(&ok).unwrap()).unwrap();
+        let snap = read_legacy_backup(&p).unwrap();
+        assert_eq!(snap.attachments.len(), 1);
+        assert_eq!(snap.attachments[0].mime, "image/jpg");
+        assert_eq!(snap.attachments[0].sha256, sha256(jpeg));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

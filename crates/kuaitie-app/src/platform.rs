@@ -68,10 +68,35 @@ pub fn read_clipboard_text() -> Option<String> {
     clip.get_text().ok()
 }
 
+/// HWND of the window that should receive the synthetic paste.
+///
+/// The UI records this right after it hid KuaiTie: `window::hide` is
+/// synchronous when it runs on the window's own thread, so the OS has already
+/// handed the foreground back by the time this returns. `0` means "no foreign
+/// foreground window" (including "the foreground window is still KuaiTie") and
+/// must be treated as "do not paste".
 #[cfg(all(feature = "desktop", windows))]
-pub fn paste_foreground() -> bool {
-    // The caller already waited for the OS to hide KuaiTie's window and to give
-    // focus back to the previous application.
+pub fn paste_target() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let own = window::main();
+    // Handing the foreground back after a hide is not instantaneous; a stale
+    // read would resolve to KuaiTie itself and the paste would type into our own
+    // window instead of the previous application.
+    for _ in 0..6 {
+        let target = unsafe { GetForegroundWindow() } as isize;
+        if target != 0 && target != own {
+            return target;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    0
+}
+
+#[cfg(all(feature = "desktop", windows))]
+pub fn paste_foreground(target: isize) -> bool {
+    // The caller already hid KuaiTie's window and recorded the window that took
+    // the foreground back. `target` must still own the foreground when the keys
+    // go out, otherwise the paste lands in an unrelated application.
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
@@ -108,6 +133,17 @@ pub fn paste_foreground() -> bool {
     if held() {
         return false;
     }
+    // Re-check the target immediately before injecting: the user may have
+    // switched windows in the ~170 ms between the hide and this call, and a
+    // blind Ctrl+V would then paste the note into the wrong application.
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    if target == 0 || unsafe { GetForegroundWindow() } as isize != target {
+        return false;
+    }
+    // A destroyed (and possibly recycled) HWND must not receive keystrokes.
+    if unsafe { IsWindow(target as _) } == 0 {
+        return false;
+    }
     let key = |vk: u16, flags: u32| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
@@ -139,7 +175,12 @@ pub fn paste_foreground() -> bool {
 /// Non-Windows desktop builds keep the same call site; there is no synthetic
 /// Ctrl+V to send, so the copy still happens and only the paste is skipped.
 #[cfg(all(feature = "desktop", not(windows)))]
-pub fn paste_foreground() -> bool {
+pub fn paste_target() -> isize {
+    0
+}
+
+#[cfg(all(feature = "desktop", not(windows)))]
+pub fn paste_foreground(_target: isize) -> bool {
     false
 }
 
@@ -202,7 +243,14 @@ pub mod window {
         }
         if unsafe { IsWindowVisible(hwnd as _) } == 0 {
             show(hwnd, topmost);
-            focus(hwnd);
+            // Deliberately no `focus()` here: this runs on the hotkey/tray
+            // thread, and `BringWindowToTop`/`SetForegroundWindow` block on a
+            // synchronous cross-thread window message. The UI thread may be
+            // inside `Hotkey::register` waiting for this very thread to answer,
+            // which would deadlock both until the 3 s timeout. The queued
+            // command makes the UI thread call `show`+`focus` itself, so the
+            // final focus still happens - just on the thread that owns the
+            // window.
             true
         } else {
             false
@@ -237,10 +285,17 @@ pub mod window {
         }
     }
 
+    /// Hide the window synchronously.
+    ///
+    /// This one is deliberately *not* async: it runs on the window's own thread
+    /// (the UI thread), so `ShowWindow` completes before it returns and the
+    /// caller can immediately ask `GetForegroundWindow` which application got
+    /// the focus back. The async form is needed only for `show`/`focus`, which
+    /// the hotkey and tray threads call while the UI thread may be blocked.
     pub fn hide(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindowAsync, HWND_NOTOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+            SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SW_HIDE,
         };
         unsafe {
             SetWindowPos(
@@ -250,9 +305,9 @@ pub mod window {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
             );
-            ShowWindowAsync(hwnd as _, SW_HIDE);
+            ShowWindow(hwnd as _, SW_HIDE);
         }
     }
 
@@ -345,6 +400,7 @@ mod win_hotkey {
     use super::HotkeyAction;
     use crate::hotkeys::{self, Chord};
     use anyhow::{anyhow, Result};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -372,6 +428,10 @@ mod win_hotkey {
     pub struct Hotkey {
         tx: Sender<Request>,
         thread_id: u32,
+        /// Published by the worker before it blocks, and kept afterwards so a
+        /// startup timeout can still be resolved later (in `register`/`Drop`)
+        /// instead of leaking a thread that can never be woken again.
+        shared_id: std::sync::Arc<AtomicU32>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -452,7 +512,7 @@ mod win_hotkey {
         ctx: eframe::egui::Context,
         events: Sender<HotkeyAction>,
         rx: mpsc::Receiver<Request>,
-        ready: Sender<u32>,
+        shared_id: std::sync::Arc<AtomicU32>,
     ) {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         // A thread has no message queue until it calls a message function.
@@ -463,7 +523,16 @@ mod win_hotkey {
         unsafe {
             PeekMessageW(&mut probe, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         }
-        let _ = ready.send(unsafe { GetCurrentThreadId() });
+        // Stored in shared memory rather than sent through a channel: the id
+        // stays readable after a startup timeout, so `register`/`Drop` can still
+        // wake this loop instead of abandoning it.
+        let tid = unsafe { GetCurrentThreadId() };
+        shared_id.store(tid, Ordering::SeqCst);
+        // Wake immediately so a `Stop` that was queued while the owner was still
+        // waiting for the id is drained before the thread blocks.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WAKE, 0, 0);
+        }
         let mut current: [Option<(Chord, u32)>; 2] = [None, None];
         loop {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -528,21 +597,46 @@ mod win_hotkey {
     impl Hotkey {
         pub fn new(ctx: eframe::egui::Context, events: Sender<HotkeyAction>) -> Self {
             let (tx, rx) = mpsc::channel();
-            let (ready_tx, ready_rx) = mpsc::channel();
+            let shared_id = std::sync::Arc::new(AtomicU32::new(0));
+            let worker_id = std::sync::Arc::clone(&shared_id);
             let join = thread::Builder::new()
                 .name("kuaitie-hotkeys".into())
-                .spawn(move || run(ctx, events, rx, ready_tx))
+                .spawn(move || run(ctx, events, rx, worker_id))
                 .expect("启动全局热键线程失败");
-            // A timeout leaves `thread_id` at 0. The thread is then left to
-            // detach in `Drop` (its queue cannot be woken without an id), and
-            // `register` reports the service as unavailable instead of failing
-            // on every later chord.
-            let thread_id = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(0);
-            Self {
+            let mut hotkey = Self {
                 tx,
-                thread_id,
+                thread_id: 0,
+                shared_id,
                 join: Some(join),
+            };
+            // Bounded wait for the published id. A timeout no longer abandons
+            // the thread: the id stays readable in `shared_id`, so `register`
+            // and `Drop` can still reach it.
+            let _ = hotkey.wait_for_late_id(Duration::from_secs(3));
+            hotkey
+        }
+
+        /// Read the thread id the worker published (possibly after a timeout).
+        fn adopt_late_id(&mut self) -> bool {
+            if self.thread_id == 0 {
+                self.thread_id = self.shared_id.load(Ordering::SeqCst);
             }
+            self.thread_id != 0
+        }
+
+        /// Give the worker a short bounded chance to publish its id.
+        fn wait_for_late_id(&mut self, timeout: Duration) -> bool {
+            if self.adopt_late_id() {
+                return true;
+            }
+            let until = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < until {
+                thread::sleep(Duration::from_millis(2));
+                if self.adopt_late_id() {
+                    return true;
+                }
+            }
+            false
         }
 
         /// Whether the hotkey thread published its message-queue id in time.
@@ -552,7 +646,7 @@ mod win_hotkey {
         }
 
         pub fn register(&mut self, slot: usize, label: &str) -> Result<()> {
-            if self.thread_id == 0 {
+            if !self.adopt_late_id() {
                 return Err(anyhow!("热键服务尚未就绪"));
             }
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -577,9 +671,12 @@ mod win_hotkey {
     impl Drop for Hotkey {
         fn drop(&mut self) {
             let _ = self.tx.send(Request::Stop);
-            // Without a published thread id there is no message queue to wake;
-            // posting to 0 would go to the current thread's queue instead. Wait
-            // briefly and then let the (already stopping) thread detach.
+            // A thread that missed the startup deadline may have published its
+            // id afterwards; adopt it so the message loop can be woken and the
+            // thread actually exits instead of staying parked forever.
+            let _ = self.wait_for_late_id(Duration::from_millis(250));
+            // Posting to 0 would target the current thread's queue instead of
+            // the worker's, so only post once an id is known.
             if self.thread_id != 0 {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WAKE, 0, 0);
@@ -690,18 +787,21 @@ pub fn capture_screen() -> Result<(usize, usize, Vec<u8>, &'static str)> {
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
+        // Negative height requests a top-down DIB, so row 0 in the buffer is the
+        // top of the screen and the stride is exactly `w * 4` (already padded to
+        // a DWORD by the 32 bpp format).
         info.bmiHeader.biHeight = -h;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
-        let mut bgra = vec![0u8; nbytes];
+        let mut pixels = vec![0u8; nbytes];
         let got = if copied != 0 {
             GetDIBits(
                 mem,
                 bmp,
                 0,
                 h as u32,
-                bgra.as_mut_ptr().cast(),
+                pixels.as_mut_ptr().cast(),
                 &mut info,
                 DIB_RGB_COLORS,
             )
@@ -714,21 +814,42 @@ pub fn capture_screen() -> Result<(usize, usize, Vec<u8>, &'static str)> {
         if got == 0 {
             bail!("截屏读取失败");
         }
-        // GDI BI_RGB is BGRA; alpha is unused. Output tightly packed PNG.
-        let mut rgba = Vec::with_capacity(nbytes);
-        for p in bgra.chunks_exact(4) {
-            rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        // GetDIBits returns the number of scan lines it wrote. A truncated DIB
+        // would leave the tail of the buffer zeroed and silently paint a black
+        // band, so a short read is a hard error.
+        if got < h {
+            bail!("截屏数据不完整（{got}/{h} 行）");
+        }
+        // Convert BGRA -> RGBA in place: the source is GDI's BI_RGB, whose alpha
+        // byte is undefined, so it is forced to opaque. Doing this in the same
+        // buffer keeps peak memory at one full-frame allocation instead of two.
+        let expected = w as usize * h as usize * 4;
+        if pixels.len() < expected {
+            bail!("截屏缓冲大小不符");
+        }
+        for p in pixels.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
         }
         let mut out = Vec::new();
         {
             let encoder = image::codecs::png::PngEncoder::new(&mut out);
             image::ImageEncoder::write_image(
                 encoder,
-                rgba.as_slice(),
+                &pixels[..expected],
                 w as u32,
                 h as u32,
                 image::ExtendedColorType::Rgba8,
             )?;
+        }
+        // The editor stores the PNG (not the pixels), so a capture that encodes
+        // larger than the note-image limit could be taken but never saved.
+        if out.len() as u64 > kuaitie_core::MAX_IMAGE_BYTES {
+            bail!(
+                "截图编码后为 {} KB，超过 {} MB 上限",
+                out.len() / 1024,
+                kuaitie_core::MAX_IMAGE_BYTES / (1024 * 1024)
+            );
         }
         Ok((w as usize, h as usize, out, "image/png"))
     }
