@@ -411,9 +411,9 @@ fn load_settings(path: &Path) -> (Settings, Option<String>) {
                         "设置文件无法解析（{err}）；已备份为 {} 并恢复默认设置",
                         quarantined.display()
                     ),
-                    Err(keep) => format!(
-                        "设置文件无法解析（{err}）；备份副本失败（{keep}），将使用默认设置"
-                    ),
+                    Err(keep) => {
+                        format!("设置文件无法解析（{err}）；备份副本失败（{keep}），将使用默认设置")
+                    }
                 };
                 (Settings::default(), Some(note))
             }

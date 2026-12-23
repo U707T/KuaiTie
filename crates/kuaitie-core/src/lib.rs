@@ -1509,11 +1509,7 @@ impl Engine {
     }
     /// Lock-local variants of the probes below. They take the caller's
     /// transaction so the answer cannot go stale between the check and the write.
-    fn text_exists_conn(
-        conn: &Connection,
-        trimmed: &str,
-        except: Option<&str>,
-    ) -> Result<bool> {
+    fn text_exists_conn(conn: &Connection, trimmed: &str, except: Option<&str>) -> Result<bool> {
         let found = match except {
             Some(id) => conn.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM items WHERE kind='text' AND trim(content,{SQL_TRIM_SET})=? AND id<>?)"),
@@ -1976,8 +1972,7 @@ impl Engine {
                 fs::rename(&temp, path).context("无法写入导出目标")
             } else {
                 // Windows rename replaces existing files; hard_link never does.
-                fs::hard_link(&temp, path)
-                    .context("无法发布文件，请确认目标不存在且磁盘支持硬链接")
+                fs::hard_link(&temp, path).context("无法发布文件，请确认目标不存在且磁盘支持硬链接")
             }
         });
         let _ = fs::remove_file(temp);
@@ -2243,7 +2238,10 @@ impl Engine {
                 |r| r.get(0),
             )?;
             if shared == 0 {
-                tx.execute("DELETE FROM attachments WHERE digest=?", params![digest_now])?;
+                tx.execute(
+                    "DELETE FROM attachments WHERE digest=?",
+                    params![digest_now],
+                )?;
                 drop_digest = Some(digest_now.clone());
             }
         }
@@ -2344,7 +2342,10 @@ impl Engine {
                     |r| r.get(0),
                 )?;
                 if shared == 0 {
-                    tx.execute("DELETE FROM attachments WHERE digest=?", params![digest_now])?;
+                    tx.execute(
+                        "DELETE FROM attachments WHERE digest=?",
+                        params![digest_now],
+                    )?;
                     drop_digest = Some(digest_now.clone());
                 }
             }
@@ -2381,7 +2382,8 @@ impl Engine {
         // between, or clobber a pin set it just stored.
         let pins: Vec<(String, Vec<String>)> = {
             let mut stmt = tx.prepare("SELECT tag_code,item_ids FROM tag_pins")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.map(|row| {
                 let (code, ids) = row?;
                 Ok((code, split_pin(&ids)))
@@ -2982,9 +2984,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let mut e = Engine::open(&data.join("kuaitie.db")).unwrap();
         let png = b"\x89PNG\r\n\x1a\nbefore-import-image";
-        let old = e
-            .add_image_bytes(png, "image/png", "旧图片", &[])
-            .unwrap();
+        let old = e.add_image_bytes(png, "image/png", "旧图片", &[]).unwrap();
         let backup = dir.join("before-import-test");
         let report = e.import_protected(&source, &backup).unwrap();
         assert_eq!(report.counts.items, 1);
@@ -3370,9 +3370,13 @@ mod tests {
         let sqlite_out = dir.join("snapshot.sqlite");
         e.export_sqlite(&sqlite_out).unwrap();
         let copy = Connection::open(&sqlite_out).unwrap();
-        let rows: i64 = copy.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        let rows: i64 = copy
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(rows, 1);
-        let version: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = copy
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         drop(copy);
         let mut staging: Vec<String> = Vec::new();
