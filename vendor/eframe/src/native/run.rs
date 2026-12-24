@@ -221,15 +221,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        // A visible window that still needs a redraw has set `Poll` above and
-        // will receive `RedrawRequested`. For hidden windows nothing else may
-        // keep the loop awake, so without a pending repaint sleep indefinitely.
+        // If a visible window still needs a redraw, `Poll` was set above and
+        // must be preserved so it receives `RedrawRequested`. Hidden windows
+        // never set `Poll`; with no pending repaint the loop stays asleep.
         let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
-        match next_repaint_time {
-            Some(next_repaint_time) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
-            }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+        if let Some(next_repaint_time) = next_repaint_time {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
         }
     }
 }
