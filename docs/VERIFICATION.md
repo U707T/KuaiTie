@@ -288,6 +288,6 @@ CLI / CI / 文档：CLI 支持 `KUAITE_DATA`、拒绝重复与未知参数、错
 
 - 把 eframe 0.31.1 源码放入 `vendor/eframe/`（MIT/Apache-2.0，保留上游许可与 README，删测试/示例），通过根 `Cargo.toml` 的 `[patch.crates-io]` 替换 crates.io 版本；`Cargo.lock` 中 `eframe` 条目去掉 registry 来源与校验和。它不加入 workspace，避免被当成本仓库代码检查格式/测试，说明见 `vendor/eframe/PATCHES.md`。
 - 移植上游 eframe 0.34.3 对 egui#7776 / #5229 的修复：`check_redraw_requests()` 遇到 `is_visible() == Some(false)` 或 `is_minimized() == Some(true)` 的窗口不再调用 `request_redraw()` 并设为 `Poll`，而是直接 `run_ui_and_paint()`（让 `Visible(true)` 等 viewport 命令仍能处理），再把这些窗口的下次重绘时间限制在 100ms 之后；`UserEvent::RequestRepaint` 对隐藏窗口同样至少推迟 100ms；没有待处理重绘时事件循环回到 `ControlFlow::Wait`。
-- `crates/kuaitie-app/src/ui.rs` 隐藏/最小化分支删除了每秒一次的 `request_repaint_after(1s)`。热键、托盘菜单与截图恢复仍通过原生 `ShowWindow` + `ctx.request_repaint()` / winit 窗口事件唤醒；隐藏期间不再有周期重绘。
+- `crates/kuaitie-app/src/ui.rs` 保留隐藏/最小化分支每秒一次的 `request_repaint_after(1s)` 作为恢复兜底；在补丁后的 eframe 中它只会触发每秒一次的隐藏窗口直接重绘（不再进入 `Poll` 忙循环），CPU 接近空闲。热键、托盘菜单与截图恢复仍通过原生 `ShowWindow` + `ctx.request_repaint()` / winit 窗口事件唤醒。
 
 **验证**：本地未安装、未调用任何 Rust 工具链；格式、Clippy、测试、release 构建、CLI 冒烟与打包由 CI 完成（结果见提交后的 Actions 运行）。随后下载 CI 制品，用隔离数据目录做进程级测量：关闭到托盘后观察 UI 线程与进程 CPU、帧日志、最小化与前台空闲，确认隐藏后不再持续占用 CPU 且热键/托盘可正常唤回。

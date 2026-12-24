@@ -5044,16 +5044,16 @@ impl eframe::App for KuaiTie {
         self.poll_capture(ctx);
         // The custom title-bar minimize button only minimizes the native
         // viewport; unlike close-to-tray it does not change `window_visible`.
-        // Do not rebuild or paint the library in either background state.
-        // Deliberately do not request a periodic repaint here: on Windows a
-        // hidden/minimized window receives no WM_PAINT, and the old once-a-
-        // second request drove eframe into a Poll busy loop on the UI thread
-        // (~15% CPU in the tray). The patched eframe (vendor/eframe) paints
-        // hidden windows directly on demand and sleeps when nothing is
-        // scheduled; hotkey, tray and taskbar restore still wake the window
-        // through native show + `ctx.request_repaint()` / winit window events.
+        // Do not rebuild or paint the library in either background state. Keep
+        // a slow wake-up so restore/hotkey state is picked up even if the
+        // backend does not issue an immediate redraw on restore. This used to
+        // spin the UI thread at ~15% CPU because eframe 0.31.1 polled for a
+        // RedrawRequested event that Windows never delivers to a hidden
+        // window; the patched eframe in vendor/eframe paints such windows
+        // directly and throttles them instead of busy-looping.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if !self.window_visible || minimized {
+            ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
         let p = view::palette(self.dark);
