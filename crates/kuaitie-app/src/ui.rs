@@ -3181,7 +3181,7 @@ impl KuaiTie {
                 // height (up to 300px), with the footer inside it. Leave room
                 // for the tag row, remark, save buttons and modal margins so
                 // a small window never clips the top of the dialog.
-                let h = (ctx.screen_rect().height() - 477.0).clamp(190.0, 300.0);
+                let h = (ctx.screen_rect().height() - 477.0).clamp(150.0, 300.0);
                 Frame::new()
                     .fill(p.card)
                     .stroke(Stroke::new(1.5_f32, p.accent))
