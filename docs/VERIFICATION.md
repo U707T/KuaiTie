@@ -277,3 +277,17 @@ RegisterHotKey 探测（Ctrl+Alt+Space / Ctrl+Alt+N）：
 性能：`refresh()` 不再每次保存都跑全库 `integrity_check` 与「每标签一次」置顶查询（改为一次 `all_pins()`）；删除只写不读的 FTS5 表（schema v3），库体积与导入时间下降。
 
 CLI / CI / 文档：CLI 支持 `KUAITE_DATA`、拒绝重复与未知参数、错误带路径上下文、失败导入清理目录后可重试；CI 的 `cargo fmt --check` 成为硬门禁、`ui_smoke` 纳入 clippy、拒绝用例分离 stdout/stderr、缓存 key 含 `Cargo.lock`、制品只上传 ZIP 与校验文件、`SHA256SUMS.txt` 改为标准两列；测试夹具规则与 core 上限对齐；README/USAGE 按实际行为改写（悬浮条是标签网格、置顶不会自动粘贴、默认渲染后端是 Glow）。
+
+## 10. 后台空闲高 CPU 修复（eframe 隐藏窗口重绘补丁）
+
+**现象与根因（用 `ec6639c` 的 CI 制品进程级实测）**：窗口通过关闭到托盘（`WM_CLOSE` → `hide_window`）隐藏后，KuaiTie 的 UI 线程持续满核运行，5 秒内进程 `TotalProcessorTime` 增加约 4.9 秒（约一个核 100%，任务管理器里随采样窗口表现为持续十几个百分点）；窗口在前台时反而只有约 8 fps 的空闲重绘。最小化到任务栏未出现满核，但隐藏后日志帧数停止增长，说明后台没有正常的绘制节奏。
+
+根因在 eframe 0.31.1 的事件循环：Windows 上 `ShowWindow(SW_HIDE)` 的窗口收不到 `WM_PAINT`，winit 的 `request_redraw()`（`RedrawWindow(..., RDW_INTERNALPAINT)`）因此永远不会产生 `RedrawRequested`。eframe 的 `check_redraw_requests()` 到期后把事件循环设为 `ControlFlow::Poll` 并等待该事件，下一次 `new_events`/`ResumeTimeReached` 再次进入同一逻辑，循环永不入睡。应用代码在隐藏分支里每秒一次的 `request_repaint_after(1s)` 恰好不断触发这条路径，于是后台常驻约一个核。
+
+**修复**：
+
+- 把 eframe 0.31.1 源码放入 `vendor/eframe/`（MIT/Apache-2.0，保留上游许可与 README，删测试/示例），通过根 `Cargo.toml` 的 `[patch.crates-io]` 替换 crates.io 版本；`Cargo.lock` 中 `eframe` 条目去掉 registry 来源与校验和。它不加入 workspace，避免被当成本仓库代码检查格式/测试，说明见 `vendor/eframe/PATCHES.md`。
+- 移植上游 eframe 0.34.3 对 egui#7776 / #5229 的修复：`check_redraw_requests()` 遇到 `is_visible() == Some(false)` 或 `is_minimized() == Some(true)` 的窗口不再调用 `request_redraw()` 并设为 `Poll`，而是直接 `run_ui_and_paint()`（让 `Visible(true)` 等 viewport 命令仍能处理），再把这些窗口的下次重绘时间限制在 100ms 之后；`UserEvent::RequestRepaint` 对隐藏窗口同样至少推迟 100ms；没有待处理重绘时事件循环回到 `ControlFlow::Wait`。
+- `crates/kuaitie-app/src/ui.rs` 隐藏/最小化分支删除了每秒一次的 `request_repaint_after(1s)`。热键、托盘菜单与截图恢复仍通过原生 `ShowWindow` + `ctx.request_repaint()` / winit 窗口事件唤醒；隐藏期间不再有周期重绘。
+
+**验证**：本地未安装、未调用任何 Rust 工具链；格式、Clippy、测试、release 构建、CLI 冒烟与打包由 CI 完成（结果见提交后的 Actions 运行）。随后下载 CI 制品，用隔离数据目录做进程级测量：关闭到托盘后观察 UI 线程与进程 CPU、帧日志、最小化与前台空闲，确认隐藏后不再持续占用 CPU 且热键/托盘可正常唤回。

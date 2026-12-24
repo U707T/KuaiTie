@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/kuaitie-core", "crates/kuaitie-app", "crates/kuaitie-cli"]
+# Patched upstream eframe (hidden/minimized repaint fix, see
+# vendor/eframe/PATCHES.md). Kept out of the workspace so its upstream code is
+# not linted, tested or reformatted as if it were our own.
+exclude = ["vendor/eframe"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,3 +28,10 @@ strip = true
 [profile.ci]
 inherits = "release"
 debug = false
+
+[patch.crates-io]
+# Local copy of eframe 0.31.1 with the hidden/minimized repaint fix from
+# upstream eframe 0.34 backported (see vendor/eframe/PATCHES.md). It is a
+# patch rather than a path dependency so `cargo fmt --all`, clippy and tests
+# keep operating on this workspace only, and its license is kept verbatim.
+eframe = { path = "vendor/eframe" }
