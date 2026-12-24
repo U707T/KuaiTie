@@ -3177,6 +3177,10 @@ impl KuaiTie {
                     remove_image = true;
                 }
             } else {
+                // Original form: the content box takes the remaining dialog
+                // height (up to 300px), with the footer inside it. Leave room
+                // for the tag row, remark, save buttons and modal margins so
+                // a small window never clips the top of the dialog.
                 let h = (ctx.screen_rect().height() - 477.0).clamp(190.0, 300.0);
                 Frame::new()
                     .fill(p.card)
@@ -3184,16 +3188,30 @@ impl KuaiTie {
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        let out = TextEdit::multiline(&mut form.content)
-                            .id(content_id)
-                            .hint_text("内容")
-                            .frame(false)
-                            .lock_focus(true)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(8)
-                            .min_size(Vec2::new(0.0, h))
-                            .margin(Margin::symmetric(12, 10))
-                            .show(ui);
+                        // The original plugin keeps the content box at a fixed
+                        // height and scrolls inside it. A bare multiline
+                        // TextEdit instead grows to the full body height, so a
+                        // long note pushed the footer and the top of the dialog
+                        // off-screen. Cap the editor with a vertical ScrollArea
+                        // so only the text scrolls.
+                        let out = ScrollArea::vertical()
+                            .id_salt(("kuaite-edit-content-scroll", form_key))
+                            .max_height(h)
+                            .drag_to_scroll(false)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                TextEdit::multiline(&mut form.content)
+                                    .id(content_id)
+                                    .hint_text("内容")
+                                    .frame(false)
+                                    .lock_focus(true)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(8)
+                                    .min_size(Vec2::new(0.0, h))
+                                    .margin(Margin::symmetric(12, 10))
+                                    .show(ui)
+                            })
+                            .inner;
                         if form.focus_pending {
                             out.response.request_focus();
                             form.focus_pending = false;
@@ -3226,6 +3244,24 @@ impl KuaiTie {
                                 i.consume_key(egui::Modifiers::NONE, Key::Tab);
                             });
                         }
+                        // Original form: dashed divider above the footer, inside
+                        // the bordered content box, so the body scrolls above
+                        // it.
+                        let (sep_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        let sep_y = sep_rect.center().y;
+                        let mut x = sep_rect.left();
+                        while x < sep_rect.right() {
+                            let x2 = (x + 3.0).min(sep_rect.right());
+                            ui.painter().line_segment(
+                                [egui::pos2(x, sep_y), egui::pos2(x2, sep_y)],
+                                Stroke::new(1.0_f32, p.line),
+                            );
+                            x += 5.0;
+                        }
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .button("图片文件")
@@ -3294,6 +3330,7 @@ impl KuaiTie {
                     TextEdit::singleline(&mut form.remark)
                         .id(remark_id)
                         .hint_text("备注（可选）")
+                        .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8))
                         .min_size(Vec2::new(0.0, 58.0)),
                 )
