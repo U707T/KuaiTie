@@ -1216,7 +1216,7 @@ mod tests {
                 "_id": usage_id.clone(),
                 "_rev": "1-usage",
                 "count": 2,
-                "useAt": 1700000000100
+                "useAt": 1700000000100_i64
             }),
         );
 
