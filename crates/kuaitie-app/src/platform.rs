@@ -184,6 +184,56 @@ pub fn paste_foreground(_target: isize) -> bool {
     false
 }
 
+/// True while any uTools process is alive. The sync menu requires a fully
+/// exited uTools: its LevelDB is locked while the app is running, and a hot
+/// snapshot taken mid-write would not be reliable.
+#[cfg(all(feature = "desktop", windows))]
+pub fn utools_running() -> Result<bool> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    struct SnapshotGuard(HANDLE);
+    impl Drop for SnapshotGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(anyhow!("无法枚举进程以确认 uTools 已退出"));
+    }
+    let _guard = SnapshotGuard(snapshot);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while found != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = OsString::from_wide(&entry.szExeFile[..end]);
+        if name.to_string_lossy().eq_ignore_ascii_case("utools.exe") {
+            return Ok(true);
+        }
+        found = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    Ok(false)
+}
+
+#[cfg(all(feature = "desktop", not(windows)))]
+pub fn utools_running() -> Result<bool> {
+    bail!("uTools 同步仅支持 Windows")
+}
+
 /// Native window visibility helpers for the single KuaiTie viewport.
 ///
 /// `ViewportCommand::Visible` goes through winit's flag machinery, which has

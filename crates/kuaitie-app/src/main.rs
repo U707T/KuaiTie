@@ -9,6 +9,8 @@ mod tray;
 #[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]
+mod utools_sync;
+#[cfg(feature = "desktop")]
 mod view;
 #[cfg(all(feature = "logic", not(feature = "desktop")))]
 #[path = "view.rs"]

@@ -301,3 +301,20 @@ CLI / CI / 文档：CLI 支持 `KUAITE_DATA`、拒绝重复与未知参数、错
 ```
 
 修复前同一测量为隐藏后 5s 内 CPU 约 4.9s（约一个核 100%），修复后为 10s 共 16 ms（约 0.16%）。隐藏时 10 帧来自保留的每秒一次兜底重绘，不再进入 `Poll` 忙循环；帧日志在隐藏时几乎不增长，符合预期。
+
+## 11. 从本机 uTools 同步菜单（本轮）
+
+实现位于 `crates/kuaitie-core/src/utools_sync.rs` 与 `crates/kuaitie-app/src/utools_sync.rs`：菜单「从本机 uTools 同步…」要求在完全退出 `uTools.exe` 后，把 `%APPDATA%\uTools\database` 中最近的数据库目录复制为临时快照，只读解析 PouchDB/LevelDB，生成备份格式 1，再调用现有的自动备份 + 全量覆盖导入。源 uTools 目录不会被写入。
+
+### 本次实际执行的本地检查
+
+- 对 **uTools 8.0.2** 真实数据库做只读快照核对：`collection/collect` 16,996 条（存活 16,799，墓碑 197）、标签存活 13,648、使用记录存活 7,735、附件存活 57（55 个被图片条目引用）。所有标签引用可解析；57 个附件二进制齐全、长度一致且全部为 PNG（文件头有效）；没有重复正文或重复标签名，`kuaitie-cli verify` 的导入前校验可以通过。
+- 用独立的 Python LevelDB/PouchDB 只读原型从上述快照生成了 27,247,951 字节的格式 1 JSON 和 57 个附件；用**上一版 CI 制品**中的 `kuaitie-cli.exe verify` 得到 `ok=true`（16,799 条记录、13,648 个标签、57 个附件、7,735 条使用记录），并用同一 `import` 导入空目录后 `info` 计数一致。该原型是验证数据映射的临时工具，不进入仓库或发布产物。
+- 用 SQLite WAL 双连接测试验证了「主窗口连接保持打开、后台第二个连接做完写事务并回滚/提交」时的读取与 `VACUUM INTO` 备份可行；这是后台同步线程复用 `import_protected` 的前提。
+- 改动的 Rust 文件通过独立 `rustfmt` WASM（`@scalar/rust-fmt 0.5.0`，rustfmt 1.10.0，不走本机 Rust 工具链）的语法解析和格式检查；没有在本地执行 `cargo`、`rustc`、Clippy 或 Rust 测试。
+
+### 尚未验证（需要 CI / 构建后的真机）
+
+- CI 的 `cargo fmt --check`（本机手边只有 rustfmt 1.10.0 的 WASM；CI 为 stable 1.101.0 / rustfmt 1.12.0）、Clippy、三个新增 core 单测、release 构建与打包。
+- 真实 GUI 上的菜单触发、uTools 进程拦截、同步进度弹窗、自动备份目录确认，以及从 uTools 同步后 KuaiTie 的实际展示与图片读取。
+- 同步线程中「第二个 Engine 对同一 WAL 库执行 `import_protected`」的 Rust 端到端路径（SQLite 行为已用双连接原型核对）。

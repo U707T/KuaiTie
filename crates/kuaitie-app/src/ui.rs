@@ -1,5 +1,7 @@
-//! Native interaction layer. All persistence goes through kuaitie-core; the
-//! window never opens the original uTools LevelDB. No network is used.
+//! Native interaction layer. All persistence goes through kuaitie-core; normal
+//! use never touches uTools data. The explicit sync copies uTools to a temporary
+//! snapshot and reads only that copy. No network is used.
+use crate::utools_sync::{SyncEvent, SyncOutcome};
 use crate::view;
 use crate::view::Palette;
 use anyhow::{anyhow, bail, Context, Result};
@@ -99,8 +101,35 @@ enum Dialog {
     DeleteItems,
     DeleteTag,
     Import,
+    Sync,
     Settings,
     Help,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncPhase {
+    Idle,
+    Blocked,
+    Running,
+    Done,
+    Failed,
+}
+struct SyncUi {
+    phase: SyncPhase,
+    label: String,
+    fraction: f32,
+    receiver: Option<std::sync::mpsc::Receiver<SyncEvent>>,
+    outcome: Option<SyncOutcome>,
+}
+impl Default for SyncUi {
+    fn default() -> Self {
+        Self {
+            phase: SyncPhase::Idle,
+            label: String::new(),
+            fraction: 0.0,
+            receiver: None,
+            outcome: None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastKind {
@@ -365,6 +394,7 @@ pub struct KuaiTie {
     applied_theme: Option<bool>,
     import_path: String,
     import_report: Option<String>,
+    sync: SyncUi,
     settings: Settings,
     storage_warning: Option<String>,
     capture_at: Option<Instant>,
@@ -537,6 +567,7 @@ impl KuaiTie {
             applied_theme: None,
             import_path: String::new(),
             import_report: None,
+            sync: SyncUi::default(),
             settings,
             storage_warning: settings_warning,
             capture_at: None,
@@ -1536,6 +1567,109 @@ impl KuaiTie {
             Err(err) => self.error("导入失败（原记录保留）", err),
         }
     }
+    fn utools_sync_active(&self) -> bool {
+        self.sync.phase == SyncPhase::Running
+    }
+    fn begin_utools_sync(&mut self, ctx: &egui::Context) {
+        self.main_menu_open = false;
+        if self.sync.receiver.is_some() {
+            return;
+        }
+        self.dialog = Some(Dialog::Sync);
+        self.sync = SyncUi::default();
+        self.sync.phase = SyncPhase::Running;
+        self.sync.fraction = 0.02;
+        self.sync.label = "正在确认 uTools 已完全退出…".to_string();
+        if self.engine.is_none() {
+            self.sync.phase = SyncPhase::Failed;
+            self.sync.label = "本地资料库不可用，无法同步。".to_string();
+            ctx.request_repaint();
+            return;
+        }
+        match crate::platform::utools_running() {
+            Ok(true) => {
+                self.sync.phase = SyncPhase::Blocked;
+                self.sync.label =
+                    "检测到 uTools 正在运行。请先从系统托盘完全退出 uTools，再点「重新检测」。"
+                        .to_string();
+            }
+            Ok(false) => match crate::utools_sync::spawn(&self.data_root) {
+                Ok(receiver) => self.sync.receiver = Some(receiver),
+                Err(err) => {
+                    self.sync.phase = SyncPhase::Failed;
+                    self.sync.label = format!("无法启动同步：{err:#}");
+                }
+            },
+            Err(err) => {
+                self.sync.phase = SyncPhase::Failed;
+                self.sync.label = format!("无法确认 uTools 是否已退出：{err:#}");
+            }
+        }
+        ctx.request_repaint();
+    }
+    fn poll_utools_sync(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.sync.receiver.take() else {
+            return;
+        };
+        let mut keep_receiver = true;
+        let mut connected = true;
+        loop {
+            match receiver.try_recv() {
+                Ok(SyncEvent::Progress { label, fraction }) => {
+                    self.sync.label = label;
+                    self.sync.fraction = fraction.clamp(0.0, 1.0);
+                    ctx.request_repaint();
+                }
+                Ok(SyncEvent::Done(outcome)) => {
+                    self.sync.phase = SyncPhase::Done;
+                    self.sync.fraction = 1.0;
+                    self.sync.label = "同步完成".to_string();
+                    self.finish_utools_sync(outcome);
+                    keep_receiver = false;
+                    connected = false;
+                    ctx.request_repaint();
+                    break;
+                }
+                Ok(SyncEvent::Failed(message)) => {
+                    self.sync.phase = SyncPhase::Failed;
+                    self.sync.label =
+                        format!("{message}\nKuaiTie 原资料库没有被替换，uTools 源数据未被修改。");
+                    keep_receiver = false;
+                    ctx.request_repaint();
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    connected = false;
+                    if self.sync.phase == SyncPhase::Running {
+                        self.sync.phase = SyncPhase::Failed;
+                        self.sync.label =
+                            "同步线程意外结束，未能确认最终结果。请检查 KuaiTie 资料库；uTools 源数据未被修改。"
+                                .to_string();
+                    }
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
+        if keep_receiver && connected {
+            self.sync.receiver = Some(receiver);
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+    fn finish_utools_sync(&mut self, outcome: SyncOutcome) {
+        self.view = ViewMode::Normal;
+        self.mode = Mode::All;
+        self.tag_code.clear();
+        self.query.clear();
+        self.batch = false;
+        self.batch_ids.clear();
+        self.selected = 0;
+        self.page = 1;
+        self.code_cache.clear();
+        self.sync.outcome = Some(outcome);
+        self.refresh();
+    }
     fn poll_hotkey(&mut self, ctx: &egui::Context) {
         while let Ok(action) = self.hotkey_events.try_recv() {
             match action {
@@ -2123,6 +2257,7 @@ impl KuaiTie {
                             };
                         item(ui, "打开数据目录", "data", false);
                         item(ui, "导入 uTools / KuaiTie 备份…", "import", false);
+                        item(ui, "从本机 uTools 同步…", "utools_sync", false);
                         item(ui, "导出 JSON 备份", "export_json", false);
                         item(ui, "导出 SQLite 查阅库", "export_sqlite", false);
                         ui.separator();
@@ -2183,6 +2318,7 @@ impl KuaiTie {
                     self.start_import(path);
                 }
             }
+            "utools_sync" => self.begin_utools_sync(ctx),
             "export_json" | "export_sqlite" => {
                 let json = action == "export_json";
                 self.export_with_dialog(json);
@@ -4015,6 +4151,7 @@ impl KuaiTie {
                     ui.add_space(10.0);
                     settings_heading(ui, "数据与隐私", p);
                     ui.label(RichText::new("KuaiTie 不登录、不联网、不写入 uTools 数据库。记录、标签和图片保存在本地数据目录；设置文件为 settings.json。备份导入前会自动导出当前资料库。").size(12.5).color(p.muted));
+                    ui.label(RichText::new("菜单「从本机 uTools 同步…」会先要求完全退出 uTools，再只读复制并转换其数据；替换 KuaiTie 资料库前也会自动备份当前资料库。").size(12.5).color(p.muted));
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -4040,12 +4177,17 @@ impl KuaiTie {
             return;
         };
         let p = view::palette(self.dark);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && kind != Dialog::Import {
+        let escape_blocked =
+            kind == Dialog::Import || (kind == Dialog::Sync && self.utools_sync_active());
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !escape_blocked {
             if kind == Dialog::Settings && self.hotkey_capture.is_some() {
                 // The settings sheet consumes Escape to cancel recording.
             } else {
                 self.hotkey_capture = None;
                 self.dialog = None;
+                if kind == Dialog::Sync {
+                    self.sync = SyncUi::default();
+                }
                 if kind == Dialog::Note {
                     // A pending screenshot has hidden the window; cancelling must
                     // bring it straight back instead of waiting for the capture
@@ -4195,6 +4337,162 @@ impl KuaiTie {
                     },
                 );
             }
+            Dialog::Sync => self.utools_sync_dialog(ctx, p),
+        }
+    }
+    fn utools_sync_dialog(&mut self, ctx: &egui::Context, p: Palette) {
+        let phase = self.sync.phase;
+        let mut close = false;
+        let mut retry = false;
+        Self::modal_shell(
+            ctx,
+            "kuaite-utools-sync",
+            "从本机 uTools 同步（全量覆盖）",
+            560.0,
+            p,
+            |ui| {
+                ui.label(
+                    RichText::new(
+                        "将读取本机 uTools「备忘快贴」的当前数据，并在自动备份 KuaiTie 资料库后全量覆盖。uTools 源数据只读，不会被修改。",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                );
+                ui.add_space(10.0);
+                match phase {
+                    SyncPhase::Idle => {}
+                    SyncPhase::Blocked => {
+                        ui.label(RichText::new(&self.sync.label).size(13.0).color(p.text));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("重新检测").color(p.on_accent))
+                                        .fill(p.accent),
+                                )
+                                .clicked()
+                            {
+                                retry = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    SyncPhase::Running => {
+                        ui.label(RichText::new(&self.sync.label).size(13.0).color(p.text));
+                        ui.add_space(10.0);
+                        let (bar, _) =
+                            ui.allocate_exact_size(Vec2::new(520.0, 8.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(bar, CornerRadius::same(4), p.line);
+                        let fraction = self.sync.fraction.clamp(0.0, 1.0);
+                        let filled_width = bar.width() * fraction;
+                        if filled_width > 0.0 {
+                            let filled = egui::Rect::from_min_size(
+                                bar.min,
+                                Vec2::new(filled_width, bar.height()),
+                            );
+                            painter.rect_filled(filled, CornerRadius::same(4), p.accent);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("{:.0}%", fraction * 100.0))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    }
+                    SyncPhase::Done => {
+                        if let Some(outcome) = &self.sync.outcome {
+                            let counts = &outcome.import.counts;
+                            ui.label(
+                                RichText::new(
+                                    "同步完成，KuaiTie 资料库已全量替换为本机 uTools 当前数据。",
+                                )
+                                .size(14.0)
+                                .strong()
+                                .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "已写入 {} 条记录、{} 个标签、{} 个附件。",
+                                    counts.items, counts.tags, counts.attachments
+                                ))
+                                .size(12.5)
+                                .color(p.text),
+                            );
+                            if let Some(dir) = &outcome.before_import {
+                                ui.label(
+                                    RichText::new(format!("同步前自动备份：{}", dir.display()))
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("原 KuaiTie 资料库为空，没有生成旧库备份。")
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                            }
+                            for warning in outcome
+                                .source
+                                .warnings
+                                .iter()
+                                .chain(outcome.import.warnings.iter())
+                            {
+                                ui.label(RichText::new(warning).size(11.5).color(p.muted));
+                            }
+                            ui.label(
+                                RichText::new("uTools 源数据只读，未被修改。")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("关闭").color(p.on_accent))
+                                    .fill(p.accent),
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    }
+                    SyncPhase::Failed => {
+                        ui.label(
+                            RichText::new("同步失败")
+                                .size(14.0)
+                                .strong()
+                                .color(view::ERROR),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&self.sync.label).size(12.5).color(p.text));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("重试").color(p.on_accent))
+                                        .fill(p.accent),
+                                )
+                                .clicked()
+                            {
+                                retry = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            },
+        );
+        if retry {
+            self.begin_utools_sync(ctx);
+        } else if close {
+            self.dialog = None;
+            self.sync = SyncUi::default();
         }
     }
     fn tag_menus(&mut self, ctx: &egui::Context) {
@@ -5028,6 +5326,10 @@ impl eframe::App for KuaiTie {
                 crate::platform::window::set_main(hwnd);
             }
         }
+        // Poll before the close/hidden early returns: the sync worker keeps
+        // running after the window is hidden to the tray and must still be able
+        // to deliver its completion report.
+        self.poll_utools_sync(ctx);
         // Closing the OS window is intercepted and turned into "hide to tray"
         // unless the user chose Quit or disabled background residence.
         let close_requested = ctx.input(|i| i.viewport().close_requested());

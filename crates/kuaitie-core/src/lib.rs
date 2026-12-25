@@ -1,5 +1,6 @@
 //! KuaiTie's headless engine. No window, runtime or network is required.
-//! The uTools importer only reads the user's explicit backup files.
+//! Import reads explicit backup files; the optional uTools sync only reads a
+//! caller-supplied copy of the local database.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "rusqlite")]
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod utools_sync;
+pub use utools_sync::{find_utools_database, write_utools_backup, UtoolsBackupReport};
 
 /// v3 drops the write-only `fts_items` table (see `migrate`).
 pub const SCHEMA_VERSION: i64 = 3;
