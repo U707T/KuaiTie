@@ -313,8 +313,11 @@ CLI / CI / 文档：CLI 支持 `KUAITE_DATA`、拒绝重复与未知参数、错
 - 用 SQLite WAL 双连接测试验证了「主窗口连接保持打开、后台第二个连接做完写事务并回滚/提交」时的读取与 `VACUUM INTO` 备份可行；这是后台同步线程复用 `import_protected` 的前提。
 - 改动的 Rust 文件通过独立 `rustfmt` WASM（`@scalar/rust-fmt 0.5.0`，rustfmt 1.10.0，不走本机 Rust 工具链）的语法解析和格式检查；没有在本地执行 `cargo`、`rustc`、Clippy 或 Rust 测试。
 
-### 尚未验证（需要 CI / 构建后的真机）
+### CI 验证
 
-- CI 的 `cargo fmt --check`（本机手边只有 rustfmt 1.10.0 的 WASM；CI 为 stable 1.101.0 / rustfmt 1.12.0）、Clippy、三个新增 core 单测、release 构建与打包。
+- 2026-12-25 推送 `main` 的构建提交 `2c1820fa`（run `51795731633`）通过全部 CI 步骤：`cargo fmt --all --check`、workspace 与 `ui_smoke` 的 Clippy、core 单测 26 项、App 离屏 UI 测试 10 项、App 单测 3 项、release 桌面端与 CLI 构建、CLI 冒烟测试，以及便携 ZIP 与 SHA256SUMS 打包；`KuaiTie-windows-x64` 制品已上传。前两次推送分别因 uTools 文档 ID 借用与测试时间戳字面量越界在 Clippy 步骤失败，修复后本次通过。
+
+### 尚未验证（需要真机）
+
 - 真实 GUI 上的菜单触发、uTools 进程拦截、同步进度弹窗、自动备份目录确认，以及从 uTools 同步后 KuaiTie 的实际展示与图片读取。
 - 同步线程中「第二个 Engine 对同一 WAL 库执行 `import_protected`」的 Rust 端到端路径（SQLite 行为已用双连接原型核对）。
