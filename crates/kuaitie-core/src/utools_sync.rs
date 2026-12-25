@@ -237,10 +237,10 @@ fn split_logical(
             continue;
         }
         let doc: Value = serde_json::from_slice(value).context("uTools 修订内容不是有效 JSON")?;
-        let Some(id) = doc.get("_id").and_then(Value::as_str) else {
+        let Some(id) = doc.get("_id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
-        let Some(meta) = docs.get(id) else {
+        let Some(meta) = docs.get(&id) else {
             continue;
         };
         if meta.deleted {
@@ -249,8 +249,11 @@ fn split_logical(
         let Some(rev) = doc.get("_rev").and_then(Value::as_str) else {
             continue;
         };
-        if rev == meta.winning_rev && bodies.insert(id.to_string(), doc).is_some() {
-            bail!("uTools 文档出现重复的当前修订：{id}");
+        if rev == meta.winning_rev {
+            let duplicate = bodies.insert(id.clone(), doc).is_some();
+            if duplicate {
+                bail!("uTools 文档出现重复的当前修订：{id}");
+            }
         }
     }
 
